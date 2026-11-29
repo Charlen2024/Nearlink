@@ -26,6 +26,8 @@ This single-instance setup improves process recovery; one VPS is not multi-node 
 
 The production Caddy configuration is in `deploy/Caddyfile`. Keep domain DNS pointed at the server and allow inbound TCP ports 80 and 443 so ACME certificate issuance and renewal can work. For mainland China hosting, complete the required ICP filing before offering the site publicly.
 
+The Windows and Android update clients use the HTTPS IP endpoint `https://62.234.27.86`, so release checks do not depend on domain DNS. Caddy obtains and renews a short-lived public IP certificate through ACME; keep Caddy running and inbound ports 80/443 reachable. `default_sni` is required because TLS clients connecting to a numeric IP omit SNI. The product website's domain URL still depends on domain accessibility and ICP status.
+
 ## Client release updates
 
 The Go service reads per-platform manifests and packages from `NEARLINK_RELEASES_DIR` (production: `/var/lib/nearlink-site/releases`). The manifests are `windows.json` and `android.json`; package names are `Nearlink-Windows-x64.zip` and `Nearlink-Android.apk`. The release workflow installs these four files atomically per file, while the app installer verifies the SHA-256 from the manifest.

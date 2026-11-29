@@ -34,7 +34,7 @@ onUnmounted(() => {
       <p>手机、平板和电脑连在同一局域网时，可以直接互传消息和文件。收到的文件保存在接收设备，你可以在会话里预览或保存。</p>
       <details id="privacy" class="privacy-note">
         <summary>隐私与安全说明</summary>
-        <p>当前版本的设备间传输尚未提供端到端加密。传输敏感文件时，请使用可信的局域网，并确认连接的是自己的设备。</p>
+        <p>消息与文件通过设备间的 TLS 加密连接传输，配对后会校验对方的设备证书指纹。Nearlink 官网不参与消息或文件中转。首次配对仍需确认附近设备身份，请只连接你信任的设备。</p>
       </details>
     </div>
     <div class="transfer-explainer">

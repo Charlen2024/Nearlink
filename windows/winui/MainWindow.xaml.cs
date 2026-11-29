@@ -20,6 +20,7 @@ using Microsoft.UI.Xaml.Input;
 using Polyline = Microsoft.UI.Xaml.Shapes.Polyline;
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
+using Microsoft.Extensions.Logging;
 using QRCoder;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Pickers;
@@ -36,6 +37,7 @@ namespace Nearlink.Native;
 
 public sealed partial class MainWindow : Window
 {
+    private static readonly ILogger Logger = NearlinkLog.CreateLogger<MainWindow>();
     private readonly TransferHost _host = new();
     private readonly CancellationTokenSource _stop = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
@@ -43,6 +45,7 @@ public sealed partial class MainWindow : Window
     private readonly List<string> _pageHistory = ["chat"];
     private readonly HashSet<string> _messageIds = [];
     private readonly SemaphoreSlim _incomingApprovalDialog = new(1, 1);
+    private readonly SemaphoreSlim _fileUploadSlots = new(3, 3);
     private AppNotificationManager? _notificationManager;
     private DesktopSyncClient? _syncClient;
     private readonly LanDiscoveryService _discovery;
@@ -66,6 +69,8 @@ public sealed partial class MainWindow : Window
     private readonly List<string> _queuedExplorerPaths = [];
     private Storyboard? _qrStoryboard;
     private Storyboard? _radarPulseStoryboard;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _nearbyScanTimer;
+    private bool _nearbyScanning;
 
     public ObservableCollection<DeviceView> Devices { get; } = [];
     public ObservableCollection<PairedDeviceView> PairedDevices { get; } = [];
@@ -85,6 +90,10 @@ public sealed partial class MainWindow : Window
         _suppressExplorerToggle = false;
         SettingsNavigation.SelectedIndex = 0;
         _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+        _nearbyScanTimer = _dispatcher.CreateTimer();
+        _nearbyScanTimer.Interval = TimeSpan.FromSeconds(12);
+        _nearbyScanTimer.IsRepeating = false;
+        _nearbyScanTimer.Tick += NearbyScanTimer_Tick;
         try
         {
             _notificationManager = AppNotificationManager.Default;
@@ -98,7 +107,7 @@ public sealed partial class MainWindow : Window
         catch { _notificationManager = null; }
         _pairedComputers = LoadPairedComputers();
         RefreshConversationSelector();
-        _discovery = new LanDiscoveryService(_host.DeviceId, _host.DeviceName, () => _host.BaseUrl);
+        _discovery = new LanDiscoveryService(_host.DeviceId, _host.DeviceName, () => _host.BaseUrl, () => _host.TlsFingerprint);
         _discovery.DevicesChanged += devices => _dispatcher.TryEnqueue(() => UpdateNearbyDevices(devices));
         _host.PairApprovalRequested = ApprovePairRequestAsync;
         // Incoming files are accepted silently; messages are surfaced by OS notifications.
@@ -106,6 +115,13 @@ public sealed partial class MainWindow : Window
         _host.PeerSessionEvent += (peerId, message) => _dispatcher.TryEnqueue(() => HandleServerEvent(message, peerId, localPeerStore: true));
         _host.PhoneSessionEvent += (sessionId, message) => _dispatcher.TryEnqueue(() => HandleServerEvent(message, sessionId, localPhoneStore: true));
         _host.ConnectedDevicesChanged += devices => _dispatcher.TryEnqueue(() => UpdateConnectedDevices(devices));
+        _host.BaseUrlChanged += baseUrl => _dispatcher.TryEnqueue(() =>
+        {
+            var pairUrl = $"{baseUrl.TrimEnd('/')}/?code={Uri.EscapeDataString(_host.Code)}&deviceId={Uri.EscapeDataString(_host.DeviceId)}&fingerprint={_host.TlsFingerprint}";
+            LinkText.Text = pairUrl;
+            SettingsLinkText.Text = pairUrl;
+            _ = RefreshPairCodeAsync(pairUrl);
+        });
         SystemBackdrop = new MicaBackdrop();
         ConfigureTitleBar();
         _themePreference = LoadThemePreference();
@@ -192,7 +208,6 @@ public sealed partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        _radarPulseStoryboard?.Begin();
         if (_started) return;
         _started = true;
         try
@@ -200,6 +215,7 @@ public sealed partial class MainWindow : Window
             await _host.StartAsync(_stop.Token);
             _hostReady = true;
             _discovery.Start();
+            await StartNearbySearchAsync();
             DeviceNameTextBox.Text = _host.DeviceName;
             PairCodeText.Text = _host.Code;
             LinkText.Text = _host.PairUrl;
@@ -226,7 +242,7 @@ public sealed partial class MainWindow : Window
 
     private void StartSyncClient()
     {
-        _syncClient = new DesktopSyncClient(_host.LocalBaseUrl, _host.Code, _host.DesktopSessionId, _host.DeviceName);
+        _syncClient = new DesktopSyncClient(_host.LocalBaseUrl, _host.Code, _host.DesktopSessionId, _host.DeviceName, _host.TlsFingerprint);
         _syncClient.EventReceived += message => _dispatcher.TryEnqueue(() => HandleServerEvent(message));
         _syncClient.StatusChanged += status => _dispatcher.TryEnqueue(() => StatusText.Text = status);
         _syncClient.Start();
@@ -250,21 +266,27 @@ public sealed partial class MainWindow : Window
 
     private async Task CheckForWindowsUpdateAsync(bool showCurrent)
     {
+#if DEBUG
+        if (showCurrent) await ShowDialogAsync("调试版本", "本地调试构建不参与正式版更新检测。请使用正式版检查更新。");
+#else
         try
         {
             var release = await GetWindowsUpdateManifestAsync(_stop.Token);
             if (release is null || !Version.TryParse(release.Version.TrimStart('v'), out var latest))
                 throw new InvalidDataException("服务器返回的版本信息无效");
+            if (!showCurrent && string.Equals(ReadDismissedWindowsUpdateVersion(), release.Version, StringComparison.OrdinalIgnoreCase)) return;
             var current = typeof(MainWindow).Assembly.GetName().Version ?? new Version(1, 0, 0);
             if (latest <= current)
             {
                 if (showCurrent) await ShowDialogAsync("已是最新版本", $"Nearlink {current.ToString(3)} 已是最新版本。");
                 return;
             }
+            var notes = release.Notes?.Trim();
+            if (string.Equals(notes, $"Nearlink {release.Version} 已发布。", StringComparison.Ordinal)) notes = "";
             var dialog = new ContentDialog
             {
-                Title = $"Nearlink 有新版本 {release.Version}",
-                Content = string.IsNullOrWhiteSpace(release.Notes) ? "现在下载并安装更新？" : release.Notes,
+                Title = $"发现新版本 Nearlink {latest.ToString(3)}",
+                Content = $"{(string.IsNullOrWhiteSpace(notes) ? "" : notes + Environment.NewLine + Environment.NewLine)}当前版本：{current.ToString(3)}\n最新版本：{latest.ToString(3)}\n现在下载并安装更新吗？",
                 PrimaryButtonText = "下载并更新",
                 CloseButtonText = "稍后",
                 DefaultButton = ContentDialogButton.Primary,
@@ -276,6 +298,10 @@ public sealed partial class MainWindow : Window
                 try { await DownloadAndInstallWindowsUpdateAsync(release); }
                 catch (Exception ex) { await ShowDialogAsync("更新失败", $"Nearlink 更新未能安装：{ex.Message}"); }
             }
+            else
+            {
+                SaveDismissedWindowsUpdateVersion(release.Version);
+            }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
         catch (Exception ex)
@@ -284,6 +310,29 @@ public sealed partial class MainWindow : Window
                 ? ex.Message
                 : $"暂时无法检查更新：{ex.Message}");
         }
+#endif
+    }
+
+    private static string DismissedWindowsUpdateVersionPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "dismissed-windows-update.txt");
+
+    private static string ReadDismissedWindowsUpdateVersion()
+    {
+        try { return File.Exists(DismissedWindowsUpdateVersionPath) ? File.ReadAllText(DismissedWindowsUpdateVersionPath).Trim() : ""; }
+        catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
+    }
+
+    private static void SaveDismissedWindowsUpdateVersion(string version)
+    {
+        try
+        {
+            var path = DismissedWindowsUpdateVersionPath;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, version);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static readonly UpdateConnectionRoute[] UpdateConnectionRoutes =
@@ -321,7 +370,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 using var client = CreateUpdateHttpClient(route, TimeSpan.FromSeconds(4));
-                return await client.GetFromJsonAsync<UpdateManifest>("https://charlen.top/api/v1/releases/windows", cancellationToken);
+                return await client.GetFromJsonAsync<UpdateManifest>("https://62.234.27.86/api/v1/releases/windows", cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
@@ -335,7 +384,7 @@ public sealed partial class MainWindow : Window
 
     private async Task DownloadAndInstallWindowsUpdateAsync(UpdateManifest release)
     {
-        if (!Uri.TryCreate(new Uri("https://charlen.top"), release.DownloadUrl, out var uri) || uri.Scheme != Uri.UriSchemeHttps || uri.Host != "charlen.top")
+        if (!Uri.TryCreate(new Uri("https://62.234.27.86"), release.DownloadUrl, out var uri) || uri.Scheme != Uri.UriSchemeHttps || uri.Host != "62.234.27.86")
             throw new InvalidDataException("更新下载地址无效");
         var processPath = Environment.ProcessPath ?? throw new InvalidOperationException("无法定位 Nearlink 程序文件");
         var updateDirectory = Path.Combine(Path.GetTempPath(), "Nearlink-update-" + Guid.NewGuid().ToString("N"));
@@ -377,30 +426,23 @@ public sealed partial class MainWindow : Window
     private async Task DownloadWindowsUpdateArchiveAsync(Uri uri, string archivePath, CancellationToken cancellationToken)
     {
         Exception? lastError = null;
-        var partialPath = archivePath + ".partial";
         foreach (var route in UpdateConnectionRoutes)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 using var client = CreateUpdateHttpClient(route, TimeSpan.FromMinutes(10));
-                using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-                response.EnsureSuccessStatusCode();
-                await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-                await using (var output = new FileStream(partialPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-                    await input.CopyToAsync(output, cancellationToken);
-                File.Move(partialPath, archivePath, overwrite: true);
+                await ReliableTransfer.DownloadFileAsync(client, uri.AbsoluteUri, archivePath, cancellationToken: cancellationToken);
                 return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
             {
                 lastError = ex;
-                try { File.Delete(partialPath); } catch { }
                 await Task.Delay(250, cancellationToken);
             }
         }
-        throw new HttpRequestException("更新包无法稳定下载。请检查代理连接后重试。", lastError);
+        throw new HttpRequestException("更新包无法完整下载；已保留可续传的数据，请检查网络后重试。", lastError);
     }
 
     private static string EscapePowerShell(string value) => value.Replace("'", "''", StringComparison.Ordinal);
@@ -439,6 +481,12 @@ public sealed partial class MainWindow : Window
         var bitmap = new BitmapImage();
         await bitmap.SetSourceAsync(stream);
         return bitmap;
+    }
+
+    private async Task RefreshPairCodeAsync(string pairUrl)
+    {
+        try { QrImage.Source = await BuildQrImageAsync(pairUrl); }
+        catch (Exception) { }
     }
 
     private void HandleServerEvent(TransferHost.ServerEvent message, string? sourcePeerId = null, bool localPeerStore = false, bool localPhoneStore = false)
@@ -517,12 +565,48 @@ public sealed partial class MainWindow : Window
         var preview = new Image { Source = source, Stretch = Stretch.Uniform, MaxWidth = 1100, MaxHeight = 760, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
         var ink = new Canvas();
         Polyline? activeStroke = null;
+        var inkColor = Colors.Red;
+        var eraserEnabled = false;
+
+        bool EraseAt(Windows.Foundation.Point point)
+        {
+            const double eraseRadius = 18;
+            var radiusSquared = eraseRadius * eraseRadius;
+            foreach (var stroke in ink.Children.OfType<Polyline>().Reverse().ToArray())
+            {
+                for (var index = 0; index < stroke.Points.Count; index++)
+                {
+                    var start = stroke.Points[index];
+                    var end = index + 1 < stroke.Points.Count ? stroke.Points[index + 1] : start;
+                    var dx = end.X - start.X;
+                    var dy = end.Y - start.Y;
+                    var lengthSquared = dx * dx + dy * dy;
+                    var amount = lengthSquared == 0 ? 0 : Math.Clamp(((point.X - start.X) * dx + (point.Y - start.Y) * dy) / lengthSquared, 0, 1);
+                    var nearestX = start.X + amount * dx;
+                    var nearestY = start.Y + amount * dy;
+                    var distanceX = point.X - nearestX;
+                    var distanceY = point.Y - nearestY;
+                    if (distanceX * distanceX + distanceY * distanceY > radiusSquared) continue;
+                    ink.Children.Remove(stroke);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         ink.PointerPressed += (_, args) =>
         {
             var point = args.GetCurrentPoint(ink).Position;
+            if (eraserEnabled)
+            {
+                EraseAt(point);
+                ink.CapturePointer(args.Pointer);
+                args.Handled = true;
+                return;
+            }
             activeStroke = new Polyline
             {
-                Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 255, 64, 64)),
+                Stroke = new SolidColorBrush(inkColor),
                 StrokeThickness = 4,
                 StrokeLineJoin = PenLineJoin.Round,
                 Points = new PointCollection { point }
@@ -533,6 +617,11 @@ public sealed partial class MainWindow : Window
         };
         ink.PointerMoved += (_, args) =>
         {
+            if (eraserEnabled)
+            {
+                EraseAt(args.GetCurrentPoint(ink).Position);
+                return;
+            }
             if (activeStroke is null) return;
             activeStroke.Points.Add(args.GetCurrentPoint(ink).Position);
         };
@@ -541,10 +630,66 @@ public sealed partial class MainWindow : Window
         var stage = new Grid { Width = 1100, Height = 700, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 18, 20, 25)) };
         stage.Children.Add(preview);
         stage.Children.Add(ink);
+        var palette = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var colors = new[] { Colors.Red, Colors.Orange, Colors.Yellow, Colors.LimeGreen, Colors.DodgerBlue, Colors.White, Colors.Black };
+        var colorButtons = new List<(Button Button, Windows.UI.Color Color)>();
+        Button? eraserButton = null;
+        foreach (var color in colors)
+        {
+            var swatch = new Button
+            {
+                Width = 28,
+                Height = 28,
+                Padding = new Thickness(0),
+                CornerRadius = new CornerRadius(14),
+                Background = new SolidColorBrush(color),
+                BorderBrush = new SolidColorBrush(color == inkColor ? Colors.DodgerBlue : Colors.Gray),
+                BorderThickness = new Thickness(color == inkColor ? 2 : 1),
+                Content = ""
+            };
+            swatch.Click += (_, _) =>
+            {
+                inkColor = color;
+                eraserEnabled = false;
+                if (eraserButton is not null)
+                {
+                    eraserButton.Content = "橡皮擦";
+                    eraserButton.Background = new SolidColorBrush(Colors.Transparent);
+                }
+                foreach (var (button, buttonColor) in colorButtons)
+                {
+                    button.BorderThickness = new Thickness(buttonColor == color ? 2 : 1);
+                    button.BorderBrush = new SolidColorBrush(buttonColor == color ? Colors.DodgerBlue : Colors.Gray);
+                }
+            };
+            colorButtons.Add((swatch, color));
+            palette.Children.Add(swatch);
+        }
+        eraserButton = new Button { Content = "橡皮擦", MinHeight = 34, Padding = new Thickness(12, 4, 12, 4) };
+        eraserButton.Click += (_, _) =>
+        {
+            eraserEnabled = !eraserEnabled;
+            eraserButton.Content = eraserEnabled ? "✓ 橡皮擦" : "橡皮擦";
+            eraserButton.Background = new SolidColorBrush(eraserEnabled ? Windows.UI.Color.FromArgb(255, 49, 94, 168) : Colors.Transparent);
+        };
+        palette.Children.Add(eraserButton);
+        var clearButton = new Button { Content = "清除涂鸦", MinHeight = 34, Padding = new Thickness(12, 4, 12, 4) };
+        clearButton.Click += (_, _) => ink.Children.Clear();
+        palette.Children.Add(clearButton);
+        var drawingToolbar = new Border
+        {
+            Padding = new Thickness(12, 8, 12, 8),
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(235, 38, 42, 50)),
+            Child = palette
+        };
+        var drawingContent = new StackPanel { Spacing = 8 };
+        drawingContent.Children.Add(drawingToolbar);
+        drawingContent.Children.Add(stage);
         var dialog = new ContentDialog
         {
             Title = item.FileName,
-            Content = stage,
+            Content = drawingContent,
             PrimaryButtonText = "保存涂鸦",
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Close,
@@ -590,9 +735,11 @@ public sealed partial class MainWindow : Window
         {
             ConversationSelector.Items.Clear();
             ConversationSelector.Items.Add(new ComboBoxItem { Content = "本机设备 · 手机会话", Tag = "local" });
-            foreach (var peer in _pairedComputers.Values.Where(peer => _onlineRemoteIds.Contains(peer.DeviceId))
-                         .OrderBy(peer => peer.Name, StringComparer.CurrentCultureIgnoreCase))
-                ConversationSelector.Items.Add(new ComboBoxItem { Content = $"{peer.Name} · 电脑", Tag = $"computer:{peer.DeviceId}" });
+            foreach (var peer in _pairedComputers.Values.OrderBy(peer => peer.Name, StringComparer.CurrentCultureIgnoreCase))
+            {
+                var status = _onlineRemoteIds.Contains(peer.DeviceId) ? "在线" : "重连中";
+                ConversationSelector.Items.Add(new ComboBoxItem { Content = $"{peer.Name} · 电脑 · {status}", Tag = $"computer:{peer.DeviceId}" });
+            }
             ConversationSelector.SelectedItem = ConversationSelector.Items
                 .OfType<ComboBoxItem>().FirstOrDefault(item => Equals(item.Tag, selectedKey)) ?? ConversationSelector.Items[0];
         }
@@ -657,20 +804,21 @@ public sealed partial class MainWindow : Window
         {
             var paired = _pairedComputers.TryGetValue(device.DeviceId, out var saved);
             if (!paired) continue;
+            if (string.IsNullOrWhiteSpace(saved!.Fingerprint) ||
+                !string.Equals(saved.Fingerprint, device.Fingerprint, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_remoteSessions.Remove(device.DeviceId, out var staleSession)) _ = staleSession.DisposeAsync();
+                continue;
+            }
             if (!string.Equals(saved!.BaseUrl, device.BaseUrl, StringComparison.Ordinal))
             {
-                _pairedComputers[device.DeviceId] = saved with { BaseUrl = device.BaseUrl, Name = device.Name };
+                var updated = saved with { BaseUrl = device.BaseUrl, Name = device.Name };
+                _pairedComputers[device.DeviceId] = updated;
                 SavePairedComputers();
+                if (_remoteSessions.TryGetValue(device.DeviceId, out var session))
+                    session.UpdateBaseUrl(device.BaseUrl);
             }
             if (!_remoteSessions.ContainsKey(device.DeviceId)) StartRemoteSession(_pairedComputers[device.DeviceId]);
-        }
-        if (_activeRemoteId is not null && _pairedComputers.TryGetValue(_activeRemoteId, out var active) &&
-            discovered.FirstOrDefault(device => device.DeviceId == _activeRemoteId) is { } activeBeacon &&
-            !string.Equals(active.BaseUrl, activeBeacon.BaseUrl, StringComparison.Ordinal))
-        {
-            _pairedComputers[_activeRemoteId] = active with { BaseUrl = activeBeacon.BaseUrl, Name = activeBeacon.Name };
-            SavePairedComputers();
-            _ = ReconnectActiveRemoteAsync(_pairedComputers[_activeRemoteId]);
         }
         RefreshNearbyDevices();
         RefreshConversationSelector();
@@ -683,17 +831,122 @@ public sealed partial class MainWindow : Window
         {
             var paired = _pairedComputers.TryGetValue(device.DeviceId, out var saved);
             NearbyDevices.Add(new NearbyDeviceView(device.DeviceId, device.Name, device.BaseUrl,
-                paired ? "已配对 · 点击打开传输" : "首次连接需对方确认", paired, "computer"));
+                paired ? "已配对 · 点击打开传输" : "首次连接需对方确认", paired, "computer", device.Fingerprint));
         }
         foreach (var device in Devices.Where(device => string.Equals(device.Kind, "phone", StringComparison.OrdinalIgnoreCase)))
         {
             if (NearbyDevices.Any(nearby => nearby.DeviceId == device.Id)) continue;
             NearbyDevices.Add(new NearbyDeviceView(device.Id, device.Name, "", "已连接 · 点击打开传输", true, "phone-session"));
         }
-        NearbyDeviceCountText.Text = NearbyDevices.Count == 0 ? "0 台" : $"{NearbyDevices.Count} 台";
-        EmptyNearbyText.Visibility = NearbyDevices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (NearbyDevices.Count == 0)
-            EmptyNearbyText.Text = "正在查找同一局域网内可连接的 Nearlink 设备…";
+        NearbyDeviceCountText.Text = _nearbyScanning ? $"搜索中 · {NearbyDevices.Count} 台" : $"{NearbyDevices.Count} 台";
+        NearbyScanTitle.Text = _nearbyScanning
+            ? NearbyDevices.Count == 0 ? "正在搜索附近的设备…" : $"发现 {NearbyDevices.Count} 台附近设备"
+            : NearbyDevices.Count == 0 ? "本次没有发现设备" : $"发现 {NearbyDevices.Count} 台设备";
+        NearbyScanDescription.Text = _nearbyScanning
+            ? "同一局域网内的电脑和手机会显示在这里"
+            : "点击圆弧上的设备，申请配对或打开传输";
+        EmptyNearbyText.Text = "点击已配对设备打开传输，或向新设备申请配对。";
+        NearbyRescanButton.Visibility = _nearbyScanning ? Visibility.Collapsed : Visibility.Visible;
+        RenderNearbyRadarDevices();
+    }
+
+    private async Task StartNearbySearchAsync()
+    {
+        if (!_hostReady || _stop.IsCancellationRequested) return;
+        _nearbyScanning = true;
+        _radarPulseStoryboard?.Begin();
+        NearbyRescanButton.Visibility = Visibility.Collapsed;
+        NearbyScanTitle.Text = "正在搜索附近的设备…";
+        NearbyScanDescription.Text = "同一局域网内的电脑和手机会显示在这里";
+        NearbyDeviceCountText.Text = "搜索中…";
+        await _discovery.StartSearchAsync();
+        if (_stop.IsCancellationRequested) return;
+        _nearbyScanTimer?.Stop();
+        _nearbyScanTimer?.Start();
+        RefreshNearbyDevices();
+    }
+
+    private async void NearbyRescan_Click(object sender, RoutedEventArgs e) => await StartNearbySearchAsync();
+
+    private async void NearbyScanTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) => await StopNearbySearchAsync();
+
+    private async Task StopNearbySearchAsync()
+    {
+        if (!_nearbyScanning) return;
+        _nearbyScanning = false;
+        _radarPulseStoryboard?.Stop();
+        await _discovery.StopSearchAsync();
+        RefreshNearbyDevices();
+    }
+
+    private void RenderNearbyRadarDevices()
+    {
+        RadarDeviceLayer.Children.Clear();
+        if (NearbyDevices.Count == 0) return;
+        var isDark = RootGrid.ActualTheme == ElementTheme.Dark;
+        var width = RadarDeviceLayer.Width;
+        var height = RadarDeviceLayer.Height;
+        var centerX = width / 2;
+        var centerY = height / 2;
+        var radius = Math.Min(centerX - 40, centerY - 34);
+        const int slotsPerRing = 6;
+        for (var index = 0; index < NearbyDevices.Count; index++)
+        {
+            var device = NearbyDevices[index];
+            var ring = index / slotsPerRing;
+            var slot = index % slotsPerRing;
+            var countOnRing = Math.Min(slotsPerRing, NearbyDevices.Count - ring * slotsPerRing);
+            var angle = (-90d + slot * (360d / countOnRing)) * Math.PI / 180d;
+            var ringRadius = radius * (ring == 0 ? .82 : Math.Max(.56, .98 - (ring - 1) * .18));
+            var x = centerX + Math.Cos(angle) * ringRadius;
+            var y = centerY + Math.Sin(angle) * ringRadius;
+            var accent = device.IsPaired;
+            var icon = new FontIcon
+            {
+                Glyph = device.Kind == "phone-session" ? "\uE8EA" : "\uE7F4",
+                FontSize = 15,
+                Foreground = new SolidColorBrush(accent ? Color.FromArgb(255, 40, 101, 210) : Color.FromArgb(255, 93, 106, 124))
+            };
+            var name = new TextBlock
+            {
+                Text = device.Name,
+                FontSize = 9,
+                MaxWidth = 62,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalTextAlignment = TextAlignment.Center
+            };
+            var state = new TextBlock
+            {
+                Text = device.IsPaired ? "打开传输" : "申请配对",
+                FontSize = 8,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 100, 110, 126)),
+                HorizontalTextAlignment = TextAlignment.Center
+            };
+            var content = new StackPanel { Width = 64, Height = 52, Spacing = 0, HorizontalAlignment = HorizontalAlignment.Center };
+            content.Children.Add(icon);
+            content.Children.Add(name);
+            content.Children.Add(state);
+            var button = new Button
+            {
+                Tag = device,
+                Content = content,
+                Width = 68,
+                Height = 54,
+                MinWidth = 0,
+                MinHeight = 0,
+                Padding = new Thickness(2),
+                Background = new SolidColorBrush(isDark ? Color.FromArgb(240, 34, 40, 49) : Color.FromArgb(240, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(accent ? Color.FromArgb(180, 75, 126, 214) : Color.FromArgb(150, 160, 170, 184)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            button.Click += ConnectNearby_Click;
+            Canvas.SetLeft(button, x - button.Width / 2);
+            Canvas.SetTop(button, y - button.Height / 2);
+            RadarDeviceLayer.Children.Add(button);
+        }
     }
 
     private async Task<bool> ApprovePairRequestAsync(TransferHost.PairRequest request, CancellationToken cancellationToken)
@@ -719,7 +972,7 @@ public sealed partial class MainWindow : Window
                     var approved = await dialog.ShowAsync() == ContentDialogResult.Primary;
                     if (approved && request.BaseUrl is not null && request.Token is not null)
                     {
-                        _pairedComputers[request.DeviceId] = new RemoteComputer(request.DeviceId, request.Name, request.BaseUrl, request.Token);
+                        _pairedComputers[request.DeviceId] = new RemoteComputer(request.DeviceId, request.Name, request.BaseUrl, request.Token, request.Fingerprint ?? "");
                         SavePairedComputers();
                     }
                     decision.TrySetResult(approved);
@@ -746,22 +999,33 @@ public sealed partial class MainWindow : Window
             if (!_pairedComputers.TryGetValue(item.DeviceId, out var paired))
             {
                 StatusText.Text = $"正在请求 {item.Name} 确认连接…";
-                using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+                if (item.Fingerprint.Length != 64) throw new InvalidOperationException("附近设备没有有效的安全身份，请刷新搜索后重试");
+                using var handler = new HttpClientHandler
+                {
+                    ServerCertificateCustomValidationCallback = (_, certificate, _, _) => CertificatePin.Matches(certificate, item.Fingerprint)
+                };
+                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(2) };
                 var localPeerToken = _host.GetOrCreatePeerToken(item.DeviceId);
                 using var response = await http.PostAsJsonAsync($"{baseUrl.TrimEnd('/')}/api/pair/request",
-                    new TransferHost.PairRequestBody(_host.DeviceId, _host.DeviceName, localPeerToken, _host.BaseUrl), _stop.Token);
+                    new TransferHost.PairRequestBody(_host.DeviceId, _host.DeviceName, localPeerToken, _host.BaseUrl, _host.TlsFingerprint), _stop.Token);
                 if (!response.IsSuccessStatusCode)
                     throw new InvalidOperationException(response.StatusCode == System.Net.HttpStatusCode.Forbidden
                         ? "对方拒绝了连接请求" : $"连接请求失败（{(int)response.StatusCode}）");
                 var accepted = await response.Content.ReadFromJsonAsync<TransferHost.PairResponse>(cancellationToken: _stop.Token)
                     ?? throw new InvalidDataException("配对响应无效");
                 if (accepted.DeviceId != item.DeviceId) throw new InvalidDataException("配对设备身份与发现结果不一致");
-                paired = new RemoteComputer(accepted.DeviceId, accepted.Name, baseUrl, accepted.Token);
+                paired = new RemoteComputer(accepted.DeviceId, accepted.Name, baseUrl, accepted.Token, item.Fingerprint);
                 _pairedComputers[paired.DeviceId] = paired;
                 SavePairedComputers();
             }
+            else if (paired.Fingerprint.Length != 64 || !string.Equals(paired.Fingerprint, item.Fingerprint, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("此设备的旧配对没有安全指纹，或设备身份已变化。请先在设备页移除，再重新申请配对。");
+            }
             else if (!string.Equals(paired.BaseUrl, baseUrl, StringComparison.Ordinal))
             {
+                if (!string.Equals(paired.Fingerprint, item.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("设备安全身份已变化，请先移除旧设备并重新配对");
                 paired = paired with { BaseUrl = baseUrl, Name = item.Name };
                 _pairedComputers[paired.DeviceId] = paired;
                 SavePairedComputers();
@@ -770,6 +1034,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            Logger.LogError(ex, "Pairing/activation with discovered computer failed");
             StatusText.Text = "连接失败";
             await ShowDialogAsync("无法连接这台电脑", ex.Message);
         }
@@ -806,11 +1071,11 @@ public sealed partial class MainWindow : Window
         if (_remoteSessions.TryGetValue(computer.DeviceId, out var existing))
         {
             if (string.Equals(existing.BaseUrl, computer.BaseUrl, StringComparison.Ordinal)) return existing;
-            _remoteSessions.Remove(computer.DeviceId);
-            _ = existing.DisposeAsync();
+            existing.UpdateBaseUrl(computer.BaseUrl);
+            return existing;
         }
         var session = new RemoteDesktopSession(computer.DeviceId, computer.Name, computer.BaseUrl,
-            computer.Token, _host.DeviceId, _host.DeviceName);
+            computer.Token, _host.DeviceId, _host.DeviceName, computer.Fingerprint);
         session.EventReceived += message => _dispatcher.TryEnqueue(() => HandleServerEvent(message, computer.DeviceId));
         session.StatusChanged += status => _dispatcher.TryEnqueue(() =>
         {
@@ -819,12 +1084,7 @@ public sealed partial class MainWindow : Window
             else _onlineRemoteIds.Remove(computer.DeviceId);
             var nearby = NearbyDevices.FirstOrDefault(device => device.DeviceId == computer.DeviceId);
             if (nearby is not null) nearby.Detail = online ? "已配对 · 在线" : "已配对 · 正在重连";
-            if (!online && _activeRemoteId == computer.DeviceId)
-            {
-                OpenLocalSession();
-                StatusText.Text = $"{computer.Name} 已断开，已切换到本机历史";
-            }
-            else if (_activeRemoteId == computer.DeviceId) StatusText.Text = $"{computer.Name} · {status}";
+            if (_activeRemoteId == computer.DeviceId) StatusText.Text = $"{computer.Name} · {status}";
             RefreshConversationSelector();
         });
         _remoteSessions[computer.DeviceId] = session;
@@ -1225,25 +1485,70 @@ public sealed partial class MainWindow : Window
     private async Task UploadFilesAsync(IReadOnlyList<StorageFile> files)
     {
         if (files.Count == 0) return;
-        for (var i = 0; i < files.Count; i++)
+        var remote = _activeRemoteId is not null && _remoteSessions.TryGetValue(_activeRemoteId, out var selectedRemote)
+            ? selectedRemote : null;
+        var uploads = files.Select(file => (
+            Name: Path.GetFileName(file.Path),
+            Upload: (Func<IProgress<double>, Task>)(progress => remote is not null
+                ? remote.UploadFileAsync(file.Path, progress, _stop.Token)
+                : _host.UploadFileAsync(file.Path, progress, _stop.Token)))).ToArray();
+        var failures = await UploadFilesConcurrentlyAsync(uploads);
+        if (failures.Length > 0)
         {
-            var file = files[i];
-            try
-            {
-                TransferStatusText.Text = $"正在发送 {Path.GetFileName(file.Path)}…";
-                var progress = new Progress<double>(value => _dispatcher.TryEnqueue(() => TransferStatusText.Text = $"正在发送 {Path.GetFileName(file.Path)} · {value:P0}"));
-                if (_activeRemoteId is not null && _remoteSessions.TryGetValue(_activeRemoteId, out var remote))
-                    await remote.UploadFileAsync(file.Path, progress, _stop.Token);
-                else await _host.UploadFileAsync(file.Path, progress, _stop.Token);
-            }
-            catch (Exception ex)
-            {
-                TransferStatusText.Text = $"文件发送失败：{ex.Message}";
-                return;
-            }
+            TransferStatusText.Text = $"{files.Count - failures.Length}/{files.Count} 个文件已发送，{failures.Length} 个失败：{failures[0]}";
+            return;
         }
         TransferStatusText.Text = $"已发送 {files.Count} 个文件";
         _ = ClearTransferStatusAsync();
+    }
+
+    private async Task<string[]> UploadFilesConcurrentlyAsync(
+        IReadOnlyList<(string Name, Func<IProgress<double>, Task> Upload)> uploads)
+    {
+        if (uploads.Count == 0) return [];
+        var failures = new string?[uploads.Count];
+        var batchCompleted = 0;
+        var nextIndex = -1;
+        async Task UploadWorkerAsync()
+        {
+            while (true)
+            {
+                var index = Interlocked.Increment(ref nextIndex);
+                if (index >= uploads.Count) return;
+
+                var (name, upload) = uploads[index];
+                var acquired = false;
+                try
+                {
+                    await _fileUploadSlots.WaitAsync(_stop.Token);
+                    acquired = true;
+                    var progress = new Progress<double>(value => _dispatcher.TryEnqueue(() =>
+                    {
+                        if (Volatile.Read(ref batchCompleted) == 0)
+                            TransferStatusText.Text = $"正在并发发送 {name} · {value:P0}";
+                    }));
+                    await upload(progress);
+                }
+                catch (Exception ex)
+                {
+                    failures[index] = $"{name}（{ex.Message}）";
+                    Logger.LogError(ex, "Concurrent upload item {ItemNumber}/{ItemCount} failed", index + 1, uploads.Count);
+                    if (ex is OperationCanceledException && _stop.IsCancellationRequested) return;
+                }
+                finally
+                {
+                    if (acquired) _fileUploadSlots.Release();
+                }
+            }
+        }
+
+        // A large Explorer selection should not create one waiting task per file.
+        // Keep only three workers alive while the shared semaphore caps overlap
+        // between separate batches.
+        var workerCount = Math.Min(3, uploads.Count);
+        await Task.WhenAll(Enumerable.Range(0, workerCount).Select(_ => UploadWorkerAsync()));
+        Interlocked.Exchange(ref batchCompleted, 1);
+        return failures.Where(failure => failure is not null).Select(failure => failure!).ToArray();
     }
 
     public void HandleExplorerFiles(IReadOnlyList<string> paths)
@@ -1327,27 +1632,36 @@ public sealed partial class MainWindow : Window
 
     private async Task UploadExplorerFilesAsync(IReadOnlyList<string> paths, ExplorerSendTarget target)
     {
-        for (var index = 0; index < paths.Count; index++)
+        RemoteDesktopSession? remote = null;
+        if (!target.IsPhoneGroup)
         {
-            var path = paths[index];
-            try
+            if (!_pairedComputers.TryGetValue(target.Id, out var computer))
             {
-                TransferStatusText.Text = $"正在发送 {index + 1}/{paths.Count} · {Path.GetFileName(path)}";
-                var progress = new Progress<double>(value => _dispatcher.TryEnqueue(() => TransferStatusText.Text = $"正在发送 {index + 1}/{paths.Count} · {value:P0}"));
-                if (target.IsPhoneGroup) await _host.UploadFileAsync(path, progress, _stop.Token);
-                else
-                {
-                    if (!_pairedComputers.TryGetValue(target.Id, out var computer)) throw new InvalidOperationException("这台电脑已从配对列表移除");
-                    var session = StartRemoteSession(computer);
-                    await session.UploadFileAsync(path, progress, _stop.Token);
-                }
-            }
-            catch (Exception ex)
-            {
-                TransferStatusText.Text = $"发送失败：{Path.GetFileName(path)}";
-                await ShowDialogAsync("文件发送失败", $"{Path.GetFileName(path)}\n\n{ex.Message}");
+                TransferStatusText.Text = "发送失败：这台电脑已从配对列表移除";
                 return;
             }
+            try { remote = StartRemoteSession(computer); }
+            catch (Exception ex)
+            {
+                TransferStatusText.Text = "发送失败：无法连接目标电脑";
+                await ShowDialogAsync("文件发送失败", ex.Message);
+                return;
+            }
+        }
+
+        var uploads = paths.Select(path => (
+            Name: Path.GetFileName(path),
+            Upload: (Func<IProgress<double>, Task>)(progress => target.IsPhoneGroup
+                ? _host.UploadFileAsync(path, progress, _stop.Token)
+                : remote!.UploadFileAsync(path, progress, _stop.Token)))).ToArray();
+        var failures = await UploadFilesConcurrentlyAsync(uploads);
+        if (failures.Length > 0)
+        {
+            TransferStatusText.Text = $"{paths.Count - failures.Length}/{paths.Count} 个文件已发送，{failures.Length} 个失败";
+            var details = string.Join("\n", failures.Take(5));
+            if (failures.Length > 5) details += $"\n还有 {failures.Length - 5} 个失败";
+            await ShowDialogAsync("文件发送失败", details);
+            return;
         }
         TransferStatusText.Text = string.Empty;
     }
@@ -1611,6 +1925,7 @@ public sealed partial class MainWindow : Window
 
     private async void Window_Closed(object sender, WindowEventArgs args)
     {
+        _nearbyScanTimer?.Stop();
         _radarPulseStoryboard?.Stop();
         _uiSettings.ColorValuesChanged -= SystemColorsChanged;
         _stop.Cancel();
@@ -1641,12 +1956,13 @@ public sealed partial class MainWindow : Window
         public string DeviceId { get; }
         public string Name { get; }
         public string BaseUrl { get; }
+        public string Fingerprint { get; }
         public bool IsPaired { get; }
         public string Kind { get; }
         public string ActionText => IsPaired ? "打开传输" : "申请配对";
         public string Detail { get => _detail; set { if (_detail == value) return; _detail = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Detail))); } }
-        public NearbyDeviceView(string deviceId, string name, string baseUrl, string detail, bool isPaired, string kind)
-        { DeviceId = deviceId; Name = name; BaseUrl = baseUrl; _detail = detail; IsPaired = isPaired; Kind = kind; }
+        public NearbyDeviceView(string deviceId, string name, string baseUrl, string detail, bool isPaired, string kind, string fingerprint = "")
+        { DeviceId = deviceId; Name = name; BaseUrl = baseUrl; _detail = detail; IsPaired = isPaired; Kind = kind; Fingerprint = fingerprint; }
         public event PropertyChangedEventHandler? PropertyChanged;
     }
 
@@ -1668,7 +1984,7 @@ public sealed partial class MainWindow : Window
         public void SetEditMode(bool enabled) => EditVisibility = enabled ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    public sealed record RemoteComputer(string DeviceId, string Name, string BaseUrl, string Token);
+    public sealed record RemoteComputer(string DeviceId, string Name, string BaseUrl, string Token, string Fingerprint = "");
     private enum ThemePreference { System, Light, Dark }
 
     public sealed class MessageView : INotifyPropertyChanged

@@ -24,6 +24,9 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.6.5" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
     <Compile Include="..\TransferHost.cs" Link="TransferHost.cs" />
+    <Compile Include="..\LanTlsIdentity.cs" Link="LanTlsIdentity.cs" />
+    <Compile Include="..\CertificatePin.cs" Link="CertificatePin.cs" />
+    <Compile Include="..\NearlinkLog.cs" Link="NearlinkLog.cs" />
     <Compile Include="..\TransferStore.cs" Link="TransferStore.cs" />
     <Compile Include="..\LanDiscoveryService.cs" Link="LanDiscoveryService.cs" />
     <Compile Include="..\RemoteDesktopSession.cs" Link="RemoteDesktopSession.cs" />

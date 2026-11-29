@@ -91,7 +91,7 @@
                         <StackPanel Spacing="7" Padding="0,0,6,0">
                             <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12" Padding="10,12" Margin="0,0,0,7">
                                 <StackPanel HorizontalAlignment="Stretch" Spacing="2">
-                                    <Grid x:Name="RadarStage" Width="220" Height="142" HorizontalAlignment="Center">
+                                    <Grid x:Name="RadarStage" Width="270" Height="220" HorizontalAlignment="Center">
                                         <Grid.Resources>
                                             <Storyboard x:Name="RadarPulseStoryboard">
                                                 <DoubleAnimation Storyboard.TargetName="RadarPulse" Storyboard.TargetProperty="Opacity" From="0.55" To="0" Duration="0:0:1.9" RepeatBehavior="Forever" />
@@ -99,19 +99,20 @@
                                                 <DoubleAnimation Storyboard.TargetName="RadarPulseScale" Storyboard.TargetProperty="ScaleY" From="1" To="3.2" Duration="0:0:1.9" RepeatBehavior="Forever" />
                                             </Storyboard>
                                         </Grid.Resources>
-                                        <Ellipse Width="136" Height="136" Stroke="{ThemeResource CardStrokeColorDefaultBrush}" StrokeThickness="1" />
-                                        <Ellipse Width="100" Height="100" Stroke="{ThemeResource CardStrokeColorDefaultBrush}" StrokeThickness="1" />
-                                        <Ellipse Width="64" Height="64" Stroke="{ThemeResource AccentFillColorSecondaryBrush}" StrokeThickness="1.5" />
+                                        <Ellipse Width="174" Height="174" Stroke="{ThemeResource CardStrokeColorDefaultBrush}" StrokeThickness="1" />
+                                        <Ellipse Width="132" Height="132" Stroke="{ThemeResource CardStrokeColorDefaultBrush}" StrokeThickness="1" />
+                                        <Ellipse Width="90" Height="90" Stroke="{ThemeResource AccentFillColorSecondaryBrush}" StrokeThickness="1.5" />
                                         <Ellipse x:Name="RadarPulse" Width="24" Height="24" Fill="{ThemeResource AccentFillColorDefaultBrush}" Opacity="0.55" HorizontalAlignment="Center" VerticalAlignment="Center">
                                             <Ellipse.RenderTransform>
                                                 <ScaleTransform x:Name="RadarPulseScale" CenterX="12" CenterY="12" ScaleX="1" ScaleY="1" />
                                             </Ellipse.RenderTransform>
                                         </Ellipse>
-                                        <Ellipse Width="12" Height="12" Fill="{ThemeResource AccentFillColorDefaultBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <Ellipse Width="7" Height="7" Fill="{ThemeResource AccentFillColorDefaultBrush}" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,7,0,0" />
+                                        <Ellipse Width="48" Height="48" Fill="{ThemeResource AccentFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <FontIcon Glyph="&#xE701;" FontSize="24" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Canvas x:Name="RadarDeviceLayer" Width="270" Height="220" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Grid>
-                                    <TextBlock Text="正在搜索附近的设备" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                                    <TextBlock Text="同一局域网内的电脑和手机会显示在这里" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="NearbyScanTitle" Text="正在搜索附近的设备…" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="NearbyScanDescription" Text="同一局域网内的电脑和手机会显示在这里" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Border>
                             <Grid Margin="2,12,2,2">
@@ -119,23 +120,8 @@
                                 <TextBlock Text="搜索到的设备" FontSize="14" FontWeight="SemiBold" />
                                 <TextBlock x:Name="NearbyDeviceCountText" Grid.Column="1" Text="搜索中…" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
                             </Grid>
-                            <TextBlock x:Name="EmptyNearbyText" Text="正在查找同一局域网内可连接的 Nearlink 设备…" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="4,4,4,8" TextWrapping="Wrap" />
-                            <ListView x:Name="NearbyDeviceList" ItemsSource="{x:Bind NearbyDevices}" Background="Transparent" BorderThickness="0" Padding="0" SelectionMode="None" ScrollViewer.VerticalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled">
-                                <ListView.ItemTemplate>
-                                    <DataTemplate>
-                                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,5">
-                                            <Grid ColumnSpacing="8">
-                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                                <StackPanel VerticalAlignment="Center" Spacing="2">
-                                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                </StackPanel>
-                                                <Button Grid.Column="1" Tag="{Binding}" Content="{Binding ActionText}" Click="ConnectNearby_Click" Style="{ThemeResource AccentButtonStyle}" VerticalAlignment="Center" />
-                                            </Grid>
-                                        </Border>
-                                    </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
+                            <TextBlock x:Name="EmptyNearbyText" Text="点击已配对设备打开传输，或向新设备申请配对。" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="4,4,4,8" TextWrapping="Wrap" />
+                            <Button x:Name="NearbyRescanButton" Content="重新搜索附近设备" Click="NearbyRescan_Click" Style="{ThemeResource AccentButtonStyle}" Visibility="Collapsed" HorizontalAlignment="Stretch" />
                         </StackPanel>
                     </ScrollViewer>
                     <TextBlock Grid.Row="2" Text="局域网直连 · 文件保存在此电脑" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Margin="2,14,0,0" />

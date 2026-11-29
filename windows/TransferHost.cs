@@ -5,9 +5,11 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Globalization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
@@ -23,6 +25,7 @@ namespace Nearlink.Native;
 public sealed class TransferHost : IAsyncDisposable
 {
     private const long MaxFileSize = 1024L * 1024 * 1024;
+    private readonly int _listenPort;
     private readonly SemaphoreSlim _uploadSlots = new(3, 3);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<WebSocket, Peer> _peers = new();
@@ -33,21 +36,49 @@ public sealed class TransferHost : IAsyncDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _pairRequestTimes = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TransferGrant> _transferGrants = new(StringComparer.Ordinal);
     private readonly object _trustedPeerLock = new();
-    private readonly string _trustedPeerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "trusted-peers.json");
-    private readonly string _deviceNamePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "device-name.txt");
-    private readonly string _code = LoadOrCreatePairCode();
-    private readonly string _sessionId = LoadOrCreateDeviceId();
-    private readonly TransferStore _store = new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "transfers"));
+    private readonly string _applicationDataRoot;
+    private readonly string _trustedPeerPath;
+    private readonly string _deviceNamePath;
+    private readonly bool _enableLanHttps;
+    private readonly string _code;
+    private readonly string _sessionId;
+    private readonly TransferStore _store;
+    private readonly ILogger<TransferHost> _logger = NearlinkLog.CreateLogger<TransferHost>();
     private WebApplication? _app;
+    private LanTlsIdentity? _tlsIdentity;
     private HttpClient? _http;
+    private string _baseUrl = "";
+
+    public TransferHost() : this(51461, null, null, null, null, enableLanHttps: true) { }
+
+    // Injectable listener and store keep production defaults intact while allowing
+    // the real HTTP host to be exercised on an ephemeral port and isolated disk.
+    internal TransferHost(int listenPort, string? storageRoot, string? pairCode, string? deviceId,
+        string? applicationDataRoot = null, bool enableLanHttps = false)
+    {
+        if (listenPort is < 0 or > 65535) throw new ArgumentOutOfRangeException(nameof(listenPort));
+        _listenPort = listenPort;
+        _applicationDataRoot = applicationDataRoot ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink");
+        _trustedPeerPath = Path.Combine(_applicationDataRoot, "trusted-peers.json");
+        _deviceNamePath = Path.Combine(_applicationDataRoot, "device-name.txt");
+        _enableLanHttps = enableLanHttps;
+        _code = pairCode ?? LoadOrCreatePairCode();
+        _sessionId = deviceId ?? LoadOrCreateDeviceId();
+        var root = storageRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "transfers");
+        _store = new TransferStore(root);
+    }
 
     public string Code => _code;
     public string DeviceId => _sessionId;
     public string DeviceName { get; private set; } = LoadDeviceName();
-    public string BaseUrl { get; private set; } = "";
+    public string BaseUrl => Volatile.Read(ref _baseUrl);
     public string LocalBaseUrl { get; private set; } = "";
-    public string PairUrl => $"{BaseUrl}/?code={_code}&deviceId={Uri.EscapeDataString(_sessionId)}";
+    public string TlsFingerprint => OperatingSystem.IsWindows() ? _tlsIdentity?.Fingerprint ?? "" : "";
+    public string PairUrl => $"{BaseUrl}/?code={_code}&deviceId={Uri.EscapeDataString(_sessionId)}" +
+        (string.IsNullOrEmpty(TlsFingerprint) ? "" : $"&fingerprint={TlsFingerprint}");
     public string DesktopSessionId => _sessionId;
+    public event Action<string>? BaseUrlChanged;
     public Func<PairRequest, CancellationToken, Task<bool>>? PairApprovalRequested { get; set; }
     public Func<IncomingTransferRequest, CancellationToken, Task<bool>>? IncomingTransferApprovalRequested { get; set; }
     public event Action<string, ServerEvent>? PeerSessionEvent;
@@ -68,16 +99,36 @@ public sealed class TransferHost : IAsyncDisposable
 
     private static async Task CopyStoredFileAsync(TransferStore store, string id, string destination, CancellationToken cancellationToken)
     {
-        if (!store.TryGetFile(id, out _)) throw new FileNotFoundException("此电脑会话中找不到该文件");
+        if (!store.TryGetFile(id, out var item) || item is null)
+            throw new FileNotFoundException("此电脑会话中找不到该文件");
         var temp = destination + $".nearlink-{Guid.NewGuid():N}.tmp";
         try
         {
             await using var source = new FileStream(store.GetFilePath(id), FileMode.Open, FileAccess.Read, FileShare.Read,
                 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var target = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                await source.CopyToAsync(target, cancellationToken);
+                var buffer = new byte[128 * 1024];
+                long copied = 0;
+                while (true)
+                {
+                    var read = await source.ReadAsync(buffer, cancellationToken);
+                    if (read == 0) break;
+                    copied += read;
+                    if (copied > item.Size) throw new InvalidDataException("缓存文件大小与传输记录不一致");
+                    hash.AppendData(buffer, 0, read);
+                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+                if (copied != item.Size) throw new InvalidDataException("缓存文件不完整，未保存到目标位置");
+                var actualHash = Convert.ToHexString(hash.GetHashAndReset());
+                // Treat malformed legacy hash metadata like a missing hash. The
+                // size check above still applies; valid recorded hashes remain
+                // mandatory and are compared before the destination is replaced.
+                if (item.Sha256 is { Length: 64 } expectedHash && expectedHash.All(Uri.IsHexDigit) &&
+                    !string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("缓存文件 SHA-256 校验失败，未保存到目标位置");
                 await target.FlushAsync(cancellationToken);
                 target.Flush(flushToDisk: true);
             }
@@ -90,6 +141,11 @@ public sealed class TransferHost : IAsyncDisposable
     {
         _store.Initialize();
         LoadTrustedPeers();
+        if (_enableLanHttps)
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Nearlink TLS identity is available only on Windows hosts");
+            _tlsIdentity = LanTlsIdentity.LoadOrCreate(_sessionId);
+        }
 
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -97,15 +153,34 @@ public sealed class TransferHost : IAsyncDisposable
             WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot"),
             EnvironmentName = "Production"
         });
-        builder.Logging.ClearProviders();
+        NearlinkLog.Configure(builder.Logging);
         builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = MaxFileSize + 1024 * 1024);
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.Limits.MaxRequestBodySize = MaxFileSize + 1024 * 1024;
-            options.ListenAnyIP(51461);
+            if (_tlsIdentity is null) options.ListenAnyIP(_listenPort);
+            else if (OperatingSystem.IsWindows()) options.ListenAnyIP(_listenPort, listen => listen.UseHttps(_tlsIdentity.Certificate));
+            else throw new PlatformNotSupportedException("Nearlink TLS identity is available only on Windows hosts");
         });
 
         var app = builder.Build();
+        app.Use(async (context, next) =>
+        {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                await next();
+                if (context.Response.StatusCode >= StatusCodes.Status500InternalServerError)
+                    _logger.LogWarning("HTTP {Method} {Path} returned {StatusCode} in {ElapsedMs} ms",
+                        context.Request.Method, context.Request.Path, context.Response.StatusCode,
+                        System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "HTTP {Method} {Path} failed", context.Request.Method, context.Request.Path);
+                throw;
+            }
+        });
         app.UseWebSockets();
         MapEmbeddedAsset(app, "/", "index.html", "text/html; charset=utf-8");
         MapEmbeddedAsset(app, "/index.html", "index.html", "text/html; charset=utf-8");
@@ -131,6 +206,11 @@ public sealed class TransferHost : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(deviceId) || string.IsNullOrWhiteSpace(name) || deviceId == DeviceId)
                 return Results.BadRequest(new { error = "设备信息无效" });
             if (body.Token is not null && !IsValidPeerToken(body.Token)) return Results.BadRequest(new { error = "配对凭据无效" });
+            if (_enableLanHttps && (body.Fingerprint is null || body.Fingerprint.Length != 64 ||
+                !body.Fingerprint.All(Uri.IsHexDigit)))
+                return Results.BadRequest(new { error = "请升级设备以启用加密配对" });
+            if (body.Fingerprint is { Length: > 0 } fingerprint &&
+                (fingerprint.Length != 64 || !fingerprint.All(Uri.IsHexDigit))) return Results.BadRequest(new { error = "设备安全身份无效" });
             var remoteBaseUrl = ValidatePeerBaseUrl(body.BaseUrl, request.HttpContext.Connection.RemoteIpAddress);
             if (body.BaseUrl is not null && remoteBaseUrl is null) return Results.BadRequest(new { error = "设备地址无效" });
             var now = DateTimeOffset.UtcNow;
@@ -138,7 +218,7 @@ public sealed class TransferHost : IAsyncDisposable
                 return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             _pairRequestTimes[address] = now;
             var approve = PairApprovalRequested;
-            if (approve is null || !await approve(new PairRequest(deviceId, name, address, remoteBaseUrl, body.Token), request.HttpContext.RequestAborted))
+            if (approve is null || !await approve(new PairRequest(deviceId, name, address, remoteBaseUrl, body.Token, body.Fingerprint), request.HttpContext.RequestAborted))
                 return Results.StatusCode(StatusCodes.Status403Forbidden);
             if (IsValidPeerToken(body.Token)) RegisterPeerToken(deviceId, body.Token!);
             var token = GetOrCreatePeerToken(deviceId);
@@ -153,28 +233,31 @@ public sealed class TransferHost : IAsyncDisposable
                 : access.Store.GetHistory();
             return Results.Json(history, JsonOptions);
         });
-        app.MapGet("/api/file/{id}", (string id, HttpRequest request) =>
+        app.MapGet("/api/file/{id}", async (string id, HttpRequest request) =>
         {
             var access = ResolveAccess(request);
             if (access is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
             var store = GetFileStore(access, id, out var item);
             if (store is null) return Results.NotFound();
-            var path = store.GetFilePath(id);
+            var verified = await store.OpenVerifiedStoredFileAsync(item!, request.HttpContext.RequestAborted);
+            if (verified is null) return Results.StatusCode(StatusCodes.Status500InternalServerError);
             var name = request.Query["name"].ToString();
-            if (!string.IsNullOrWhiteSpace(item!.Sha256)) request.HttpContext.Response.Headers["X-Nearlink-SHA256"] = item.Sha256;
-            return Results.File(path, item.ContentType ?? "application/octet-stream", string.IsNullOrWhiteSpace(name) ? item.Name ?? id : Path.GetFileName(name));
+            request.HttpContext.Response.Headers["X-Nearlink-SHA256"] = verified.Sha256;
+            return Results.File(verified.Stream, item!.ContentType ?? "application/octet-stream",
+                string.IsNullOrWhiteSpace(name) ? item.Name ?? id : Path.GetFileName(name), enableRangeProcessing: true);
         });
-        app.MapGet("/api/preview/{id}", (string id, HttpRequest request) =>
+        app.MapGet("/api/preview/{id}", async (string id, HttpRequest request) =>
         {
             var access = ResolveAccess(request);
             if (access is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
             var store = GetFileStore(access, id, out var item);
             if (store is null) return Results.NotFound();
-            var path = store.GetFilePath(id);
             var contentType = item!.ContentType ?? "application/octet-stream";
             if (string.IsNullOrWhiteSpace(contentType)) contentType = "application/octet-stream";
             if (!contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
-            return Results.File(path, contentType, enableRangeProcessing: true);
+            var verified = await store.OpenVerifiedStoredFileAsync(item, request.HttpContext.RequestAborted);
+            if (verified is null) return Results.StatusCode(StatusCodes.Status500InternalServerError);
+            return Results.File(verified.Stream, contentType, enableRangeProcessing: true);
         });
         app.MapPost("/api/message", async (HttpRequest request) =>
         {
@@ -204,7 +287,7 @@ public sealed class TransferHost : IAsyncDisposable
             var fileName = CleanFileName(body.Name);
             var transferId = string.IsNullOrWhiteSpace(body.TransferId) ? Guid.NewGuid().ToString("N") : body.TransferId;
             if (string.IsNullOrWhiteSpace(sessionId) || sessionId != access.PhoneSessionId || string.IsNullOrWhiteSpace(fileName) ||
-                body.Size <= 0 || body.Size > MaxFileSize || !Guid.TryParseExact(transferId, "N", out _))
+                body.Size < 0 || body.Size > MaxFileSize || !Guid.TryParseExact(transferId, "N", out _))
                 return Results.BadRequest(new { error = "文件信息无效" });
             var address = GetRemoteAddress(request);
             var approve = IncomingTransferApprovalRequested;
@@ -228,15 +311,26 @@ public sealed class TransferHost : IAsyncDisposable
             await app.StartAsync(cancellationToken);
             var server = app.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>();
             var addresses = server.Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()?.Addresses;
-            var port = addresses?.Select(ParsePort).FirstOrDefault(value => value > 0) ?? throw new InvalidOperationException("无法获取局域网服务端口");
+            var port = addresses?.Select(ParsePort).FirstOrDefault(value => value > 0) ?? (_listenPort > 0 ? _listenPort : 0);
+            if (port <= 0) throw new InvalidOperationException("无法获取局域网服务端口");
             var address = SelectLanAddress();
-            BaseUrl = $"http://{address}:{port}";
-            LocalBaseUrl = $"http://127.0.0.1:{port}";
-            _http = new HttpClient { BaseAddress = new Uri(LocalBaseUrl), Timeout = Timeout.InfiniteTimeSpan };
+            var scheme = _tlsIdentity is null ? "http" : "https";
+            Volatile.Write(ref _baseUrl, $"{scheme}://{address}:{port}");
+            LocalBaseUrl = $"{scheme}://127.0.0.1:{port}";
+            NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+            var handler = new HttpClientHandler();
+            if (_tlsIdentity is not null)
+                handler.ServerCertificateCustomValidationCallback = (_, certificate, _, _) =>
+                    certificate is not null && string.Equals(
+                        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(certificate.GetRawCertData())),
+                        _tlsIdentity.Fingerprint, StringComparison.OrdinalIgnoreCase);
+            _http = new HttpClient(handler) { BaseAddress = new Uri(LocalBaseUrl), Timeout = Timeout.InfiniteTimeSpan };
             _app = app;
+            _logger.LogInformation("LAN transfer host started on {BaseUrl}; protocol v2", BaseUrl);
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogCritical(ex, "LAN transfer host failed to start");
             try { await app.StopAsync(CancellationToken.None); } catch { }
             await app.DisposeAsync();
             throw;
@@ -267,15 +361,17 @@ public sealed class TransferHost : IAsyncDisposable
 
     private async Task<IResult> UploadAsync(HttpRequest request)
     {
-        if (!await _uploadSlots.WaitAsync(0)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        if (!await WaitForUploadSlotAsync(request)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
         try { return await UploadCoreAsync(request); }
         finally { _uploadSlots.Release(); }
     }
 
     private async Task<IResult> UploadStatusAsync(string transferId, HttpRequest request)
     {
+        if (!TryNegotiateTransferProtocol(request)) return Results.StatusCode(StatusCodes.Status426UpgradeRequired);
         var access = ResolveAccess(request);
         if (access is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (!await WaitForUploadSlotAsync(request)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
         try
         {
             var upload = GetResumableUpload(request, access, transferId);
@@ -284,17 +380,19 @@ public sealed class TransferHost : IAsyncDisposable
             return Results.Json(new { offset = state.Offset, completed = state.Completed is not null, item = state.Completed }, JsonOptions);
         }
         catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        finally { _uploadSlots.Release(); }
     }
 
     private async Task<IResult> UploadChunkAsync(string transferId, HttpRequest request)
     {
-        if (!await _uploadSlots.WaitAsync(0)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+        if (!await WaitForUploadSlotAsync(request)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
         try { return await UploadChunkCoreAsync(transferId, request); }
         finally { _uploadSlots.Release(); }
     }
 
     private async Task<IResult> UploadChunkCoreAsync(string transferId, HttpRequest request)
     {
+        if (!TryNegotiateTransferProtocol(request)) return Results.StatusCode(StatusCodes.Status426UpgradeRequired);
         var access = ResolveAccess(request);
         if (access is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
         if (request.ContentLength is not > 0 or > 4 * 1024 * 1024)
@@ -317,8 +415,10 @@ public sealed class TransferHost : IAsyncDisposable
 
     private async Task<IResult> CompleteUploadAsync(string transferId, HttpRequest request)
     {
+        if (!TryNegotiateTransferProtocol(request)) return Results.StatusCode(StatusCodes.Status426UpgradeRequired);
         var access = ResolveAccess(request);
         if (access is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        if (!await WaitForUploadSlotAsync(request)) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
         try
         {
             var upload = GetResumableUpload(request, access, transferId);
@@ -329,6 +429,14 @@ public sealed class TransferHost : IAsyncDisposable
         }
         catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
         catch (FileNotFoundException ex) { return Results.Conflict(new { error = ex.Message }); }
+        finally { _uploadSlots.Release(); }
+    }
+
+    private async Task<bool> WaitForUploadSlotAsync(HttpRequest request)
+    {
+        if (await _uploadSlots.WaitAsync(TimeSpan.FromSeconds(8), request.HttpContext.RequestAborted)) return true;
+        request.HttpContext.Response.Headers.RetryAfter = "2";
+        return false;
     }
 
     private static TransferStore.ResumableUpload GetResumableUpload(HttpRequest request, SessionAccess access, string transferId)
@@ -338,9 +446,22 @@ public sealed class TransferHost : IAsyncDisposable
         var fromId = access.PeerDeviceId ?? access.PhoneSessionId ?? CleanName(request.Query["session"].ToString()) ?? "";
         var contentTypeProvider = new FileExtensionContentTypeProvider();
         if (!contentTypeProvider.TryGetContentType(name, out var contentType)) contentType = "application/octet-stream";
-        if (!long.TryParse(request.Query["size"], out var size)) size = 0;
+        if (!long.TryParse(request.Query["size"], NumberStyles.None, CultureInfo.InvariantCulture, out var size))
+            throw new InvalidDataException("文件大小无效");
         return new TransferStore.ResumableUpload(transferId, name, from, fromId, size,
             request.Query["sha256"].ToString(), contentType);
+    }
+
+    private static bool TryNegotiateTransferProtocol(HttpRequest request)
+    {
+        var requested = request.Headers["X-Nearlink-Transfer-Protocol"].ToString();
+        if (string.IsNullOrWhiteSpace(requested) || requested == "2")
+        {
+            request.HttpContext.Response.Headers["X-Nearlink-Transfer-Protocol"] = "2";
+            return true;
+        }
+        request.HttpContext.Response.Headers["X-Nearlink-Supported-Transfer-Protocol"] = "2";
+        return false;
     }
 
     private bool HasValidTransferGrant(HttpRequest request, SessionAccess access, TransferStore.ResumableUpload upload)
@@ -361,7 +482,7 @@ public sealed class TransferHost : IAsyncDisposable
         try { form = await request.ReadFormAsync(request.HttpContext.RequestAborted); }
         catch { return Results.BadRequest(new { error = "上传内容无效" }); }
         var file = form.Files.GetFile("file");
-        if (file is null || file.Length == 0) return Results.BadRequest(new { error = "请选择一个文件" });
+        if (file is null) return Results.BadRequest(new { error = "请选择一个文件" });
         if (IsExternalPhoneRequest(request, access))
         {
             var ticket = request.Query["ticket"].ToString();
@@ -456,9 +577,9 @@ public sealed class TransferHost : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) { }
-        catch (WebSocketException) { }
-        catch (JsonException) { }
-        catch (InvalidDataException) { }
+        catch (WebSocketException ex) { _logger.LogInformation(ex, "WebSocket peer disconnected"); }
+        catch (JsonException ex) { _logger.LogWarning(ex, "WebSocket peer sent invalid event data"); }
+        catch (InvalidDataException ex) { _logger.LogWarning(ex, "WebSocket peer exceeded protocol limits"); }
         finally
         {
             _peers.TryRemove(socket, out _);
@@ -534,10 +655,11 @@ public sealed class TransferHost : IAsyncDisposable
 
     private static bool IsValidPeerToken(string? token) => !string.IsNullOrWhiteSpace(token) && token.Length == 43 && token.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_');
 
-    private static string? ValidatePeerBaseUrl(string? baseUrl, IPAddress? remoteAddress)
+    private string? ValidatePeerBaseUrl(string? baseUrl, IPAddress? remoteAddress)
     {
         if (string.IsNullOrWhiteSpace(baseUrl)) return null;
-        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || uri.Scheme != "http" ||
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") ||
+            (_enableLanHttps && uri.Scheme != "https") ||
             !IPAddress.TryParse(uri.Host, out var advertisedAddress) || uri.Port is < 1 or > 65535 ||
             !string.IsNullOrEmpty(uri.UserInfo) || uri.AbsolutePath != "/") return null;
         var source = remoteAddress?.IsIPv4MappedToIPv6 == true ? remoteAddress.MapToIPv4() : remoteAddress;
@@ -557,7 +679,7 @@ public sealed class TransferHost : IAsyncDisposable
         var roomId = GetPeerRoomId(DeviceId, peerDeviceId);
         return _peerStores.GetOrAdd(roomId, id => new Lazy<TransferStore>(() =>
         {
-            var peerStore = new TransferStore(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "peer-sessions", id));
+            var peerStore = new TransferStore(Path.Combine(_applicationDataRoot, "peer-sessions", id));
             peerStore.Initialize();
             return peerStore;
         }, LazyThreadSafetyMode.ExecutionAndPublication)).Value;
@@ -570,7 +692,7 @@ public sealed class TransferHost : IAsyncDisposable
         _phoneRoomSessions[roomId] = sessionId;
         return _phoneStores.GetOrAdd(sessionId, id => new Lazy<TransferStore>(() =>
         {
-            var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "phone-sessions", GetPhoneRoomId(id));
+            var folder = Path.Combine(_applicationDataRoot, "phone-sessions", GetPhoneRoomId(id));
             Directory.CreateDirectory(folder);
             var identityPath = Path.Combine(folder, "session-id.txt");
             if (!File.Exists(identityPath)) File.WriteAllText(identityPath, id);
@@ -582,7 +704,7 @@ public sealed class TransferHost : IAsyncDisposable
 
     private IEnumerable<string> EnumeratePhoneSessions()
     {
-        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nearlink", "phone-sessions");
+        var folder = Path.Combine(_applicationDataRoot, "phone-sessions");
         if (!Directory.Exists(folder)) return [];
         return Directory.EnumerateDirectories(folder).Select(path =>
         {
@@ -734,8 +856,8 @@ public sealed class TransferHost : IAsyncDisposable
         return code;
     }
 
-    public sealed record PairRequest(string DeviceId, string Name, string Address, string? BaseUrl, string? Token);
-    public sealed record PairRequestBody(string DeviceId, string Name, string? Token = null, string? BaseUrl = null);
+    public sealed record PairRequest(string DeviceId, string Name, string Address, string? BaseUrl, string? Token, string? Fingerprint = null);
+    public sealed record PairRequestBody(string DeviceId, string Name, string? Token = null, string? BaseUrl = null, string? Fingerprint = null);
     public sealed record IncomingTransferRequest(string DeviceName, string Address, string Kind, string? FileName, long Size, string? Text);
     public sealed record PhoneFileRequest(string SessionId, string From, string Name, long Size, string? TransferId = null);
     public sealed record PairResponse(string DeviceId, string Name, string Token);
@@ -849,6 +971,34 @@ public sealed class TransferHost : IAsyncDisposable
         return adapters.FirstOrDefault()?.Address ?? "127.0.0.1";
     }
 
+    private void OnNetworkAddressChanged(object? sender, EventArgs args)
+    {
+        var port = ParsePort(LocalBaseUrl);
+        if (port <= 0) return;
+        var address = SelectLanAddress();
+        if (!IPAddress.TryParse(address, out var parsedAddress) || IPAddress.IsLoopback(parsedAddress))
+        {
+            // Address-change notifications can arrive while Wi-Fi is disconnecting
+            // and before DHCP has assigned the replacement address. Keep the last
+            // usable endpoint so peers retry it; a later address event will publish
+            // the new LAN address instead of briefly advertising localhost.
+            _logger.LogInformation("No usable LAN address yet; keeping the current peer endpoint during network handoff");
+            return;
+        }
+        var scheme = _tlsIdentity is null ? "http" : "https";
+        var updated = $"{scheme}://{address}:{port}";
+        if (string.Equals(updated, BaseUrl, StringComparison.Ordinal)) return;
+        _logger.LogInformation("LAN address changed; aborting existing peer sockets to trigger reconnect");
+        Volatile.Write(ref _baseUrl, updated);
+        // Existing TCP/WebSocket sessions retain the old interface route. Abort them
+        // after publishing the new URL so peers promptly reconnect on the new LAN.
+        foreach (var socket in _peers.Keys)
+        {
+            try { socket.Abort(); } catch { }
+        }
+        BaseUrlChanged?.Invoke(updated);
+    }
+
     private static bool IsPrivate(IPAddress address)
     {
         var bytes = address.GetAddressBytes();
@@ -863,9 +1013,15 @@ public sealed class TransferHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         _http?.Dispose();
-        if (_app is not null) await _app.StopAsync();
+        if (_app is not null)
+        {
+            _logger.LogInformation("Stopping LAN transfer host");
+            await _app.StopAsync();
+        }
         if (_app is not null) await _app.DisposeAsync();
+        if (OperatingSystem.IsWindows()) _tlsIdentity?.Dispose();
     }
 
     private sealed record SessionAccess(string RoomId, TransferStore Store, string? PeerDeviceId, string? PhoneSessionId);
