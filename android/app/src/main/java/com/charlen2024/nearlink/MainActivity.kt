@@ -12,6 +12,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.Typeface
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -71,16 +72,98 @@ import android.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.CountDownLatch
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import java.security.cert.X509Certificate
 
-private data class Desktop(val url: String, val code: String, val name: String, val session: String, val deviceId: String = "")
-private data class NearbyPhone(val id: String, val name: String, val address: String, val port: Int, val lastSeen: Long)
-private data class NearbyDesktop(val id: String, val name: String, val url: String, val lastSeen: Long)
+private data class Desktop(val url: String, val code: String, val name: String, val session: String, val deviceId: String = "", val fingerprint: String = "")
+private data class NearbyPhone(val id: String, val name: String, val address: String, val port: Int, val lastSeen: Long, val routeGeneration: Long, val transferVersion: Int = 1, val fingerprint: String = "")
+private data class NearbyDesktop(val id: String, val name: String, val url: String, val lastSeen: Long, val routeGeneration: Long, val fingerprint: String = "")
+private data class RadarDevice(val id: String, val name: String, val isPhone: Boolean, val paired: Boolean, val pending: Boolean)
+private data class DesktopOutgoingTransfer(val id: String, val reusedJournal: Boolean)
+
+private class PhoneFileTransfer(
+    val id: String,
+    val peer: NearbyPhone,
+    val uri: Uri,
+    val name: String,
+    val contentType: String,
+    val size: Long
+) {
+    val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+    val runGate = TransferRunGate()
+    @Volatile var completedBytes: Long = 0
+    @Volatile var receiverStateObserved: Boolean = false
+    @Volatile var status: String = "正在准备"
+    @Volatile var activeSocket: Socket? = null
+    @Volatile var statusView: TextView? = null
+    @Volatile var progressView: ProgressBar? = null
+    @Volatile var actionView: MaterialButton? = null
+}
 
 class PortraitCaptureActivity : CaptureActivity()
 
 class MainActivity : AppCompatActivity() {
     private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build()
+    private val phoneTlsIdentity by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { PhoneTlsIdentity(phoneId) }
+
+    /** Route LAN traffic through the current Wi-Fi even when another network is the OS default. */
+    private fun lanHttpClient(
+        readTimeoutSeconds: Long? = null,
+        network: android.net.Network? = activeWifiNetwork,
+        pinnedFingerprint: String? = null
+    ): OkHttpClient = http.newBuilder().apply {
+        network?.let { socketFactory(it.socketFactory) }
+        readTimeoutSeconds?.let { readTimeout(it, TimeUnit.SECONDS) }
+        if (!pinnedFingerprint.isNullOrBlank()) {
+            val trustManager = phoneTlsIdentity.pinnedTrustManager(pinnedFingerprint)
+            val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), SecureRandom()) }
+            sslSocketFactory(context.socketFactory, trustManager)
+            hostnameVerifier { _, session ->
+                val certificate = session.peerCertificates.firstOrNull() as? X509Certificate
+                certificate != null && phoneTlsIdentity.fingerprintMatches(certificate, pinnedFingerprint)
+            }
+        }
+    }.build()
+    private val activeDesktopTransferCalls = ConcurrentHashMap.newKeySet<Call>()
+    private fun executeDesktopTransferRequest(request: Request, network: android.net.Network?, pinnedFingerprint: String? = null): Response {
+        val routeSnapshot = LanRouteSnapshot(network, discoveryNetworkGeneration)
+        val path = request.url.encodedPath
+        val responseTimeoutSeconds = when {
+            path.endsWith("/chunk") -> {
+                val chunkSize = request.body?.contentLength()?.coerceAtLeast(0L) ?: (4L * 1024 * 1024)
+                (30L + (chunkSize / (64L * 1024L)) * 4L).coerceIn(45L, TimeUnit.MINUTES.toSeconds(8))
+            }
+            path.endsWith("/complete") -> {
+                val fileSize = request.url.queryParameter("size")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                (TimeUnit.MINUTES.toSeconds(10) + (fileSize / (1024L * 1024L)) * 2L)
+                    .coerceAtMost(TimeUnit.HOURS.toSeconds(1))
+            }
+            else -> 45L
+        }
+        // A 4 MiB chunk may take far longer than OkHttp's 10 second default on a
+        // congested LAN. The server commits each chunk durably before replying,
+        // so use a matching response budget as well. Route-change handling still
+        // cancels active calls immediately and resumes from the acknowledged offset.
+        val pin = pinnedFingerprint ?: devices.firstOrNull { device -> runCatching { URI(device.url).host == request.url.host }.getOrDefault(false) }?.fingerprint
+        if (!request.url.isHttps || pin.isNullOrBlank() || pin.length != 64 || !pin.all { it.digitToIntOrNull(16) != null })
+            throw java.io.IOException("传输已停止：设备没有经过配对确认的 HTTPS 身份，请重新配对")
+        val call = lanHttpClient(responseTimeoutSeconds, network, pin).newBuilder()
+            .writeTimeout(8, TimeUnit.MINUTES)
+            .build()
+            .newCall(request)
+        activeDesktopTransferCalls.add(call)
+        // A network callback can run after awaitWifiNetworkForTransfer() returns
+        // but before this call is registered. In that ordering, the callback's
+        // cancellation sweep misses the new call; reject it if it belongs to an
+        // older route generation or a Wi-Fi Network that is no longer active.
+        if (!routeSnapshot.isCurrent(activeWifiNetwork, discoveryNetworkGeneration)) call.cancel()
+        try { return call.execute() }
+        finally { activeDesktopTransferCalls.remove(call) }
+    }
     private val handler = Handler(Looper.getMainLooper())
+    private val wifiNetworkStateLock = java.util.concurrent.locks.ReentrantLock()
+    private val wifiNetworkChanged = wifiNetworkStateLock.newCondition()
     private val sockets = ConcurrentHashMap<String, WebSocket>()
     private val histories = ConcurrentHashMap<String, MutableList<JSONObject>>()
     private val devices = mutableListOf<Desktop>()
@@ -93,10 +176,52 @@ class MainActivity : AppCompatActivity() {
     private var deviceEditMode = false
     private val selectedPairedComputerIds = mutableSetOf<String>()
     private val selectedPairedPhoneIds = mutableSetOf<String>()
-    private var phoneServer: ServerSocket? = null
+    @Volatile private var phoneServer: ServerSocket? = null
     private var phoneServerThread: Thread? = null
+    private val activePhoneServerClients = ConcurrentHashMap.newKeySet<Socket>()
+    private val activePhoneOutboundSockets = ConcurrentHashMap.newKeySet<Socket>()
     private var phoneId: String = ""
-    private val phoneTransferExecutor = java.util.concurrent.Executors.newCachedThreadPool()
+    // Bound concurrent socket work so simultaneous large transfers cannot create
+    // an unbounded number of threads on memory-constrained Android devices.
+    private val phoneTransferExecutor = java.util.concurrent.ThreadPoolExecutor(
+        4, 4, 0L, TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue(32),
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+    )
+    private val socketDeadlineExecutor = java.util.concurrent.ScheduledThreadPoolExecutor(
+        1, java.util.concurrent.ThreadFactory { runnable ->
+            Thread(runnable, "NearlinkSocketDeadline").apply { isDaemon = true }
+        }
+    ).apply {
+        // Every request schedules a deadline; remove cancelled deadlines now so
+        // sustained traffic cannot accumulate expired timer entries in memory.
+        setRemoveOnCancelPolicy(true)
+        setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+        setContinueExistingPeriodicTasksAfterShutdownPolicy(false)
+    }
+    // Keep accepted LAN requests responsive even when outgoing transfers occupy
+    // their own workers while waiting for another device or a network route.
+    private val phoneServerExecutor = java.util.concurrent.ThreadPoolExecutor(
+        4, 4, 0L, TimeUnit.MILLISECONDS, java.util.concurrent.ArrayBlockingQueue(32),
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+    )
+    private val phoneTransferJournalLock = Any()
+    private val desktopTransferJournalLock = Any()
+    private val phoneHistoryPersistenceLock = Any()
+    private val phoneUploadLocks = Array(64) { Any() }
+    private val desktopUploadLocks = Array(64) { Any() }
+    private val phoneTransferStore by lazy {
+        PhoneTransferStore(File(filesDir, "phone-transfers"), ::removeInvalidPhoneFileHistory)
+    }
+    private val phoneSocketTransferProtocol by lazy {
+        PhoneSocketTransferProtocol(phoneTransferStore) { transfer, completed, senderName ->
+            val item = JSONObject().put("id", transfer.id).put("kind", "file").put("from", senderName)
+                .put("fromId", transfer.senderId).put("name", transfer.name).put("contentType", transfer.contentType)
+                .put("size", transfer.size).put("path", completed.path).put("time", transfer.time).put("outgoing", false)
+            appendPhoneHistory(transfer.senderId, item, durable = true)
+            main { if (page == "连接" || (page == "传输" && selectedPhoneId == transfer.senderId)) render() }
+        }
+    }
+    private val activePhoneTransfers = ConcurrentHashMap<String, PhoneFileTransfer>()
     private val pendingPhoneApprovals = ConcurrentHashMap<String, CountDownLatch>()
     private var selected = 0
     private var page = "连接"
@@ -116,7 +241,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingAnnotatedBitmap: Bitmap? = null
     private var externalUris: List<Uri> = emptyList()
     private val messageNotificationPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { }
-    private var destroyed = false
+    @Volatile private var destroyed = false
     @Volatile private var updateCheckInProgress = false
     private val updateCheckIntervalMs = 15 * 60 * 1000L
     private val updateCheckRunnable = object : Runnable {
@@ -126,6 +251,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var discoveryThread: Thread? = null
+    @Volatile private var discoveryNetworkGeneration = 0L
+    @Volatile private var activeDiscoverySockets: List<MulticastSocket> = emptyList()
+    @Volatile private var activeWifiNetwork: android.net.Network? = null
+    private var discoveryNetworkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    @Volatile private var nearbyScanning = true
+    private val nearbyScanDurationMs = 12_000L
+    private val stopNearbyScanRunnable = Runnable {
+        nearbyScanning = false
+        if (page == "连接") render()
+    }
     private var multicastLock: WifiManager.MulticastLock? = null
     private val darkMode get() = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
     private val pageBackground get() = if (darkMode) 0xff11151b.toInt() else 0xfff7f8fa.toInt()
@@ -175,6 +310,7 @@ class MainActivity : AppCompatActivity() {
         startPhoneServer()
         startDiscovery()
         buildShell()
+        beginNearbySearch(clearResults = false, refreshUi = false)
         createMessageNotificationChannel()
         connectAll()
         handleExternalFileIntent(intent)
@@ -204,11 +340,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkForAndroidUpdate(manual: Boolean) {
+        if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            if (manual) toast("本地调试版本不参与正式版更新检测")
+            return
+        }
         if (updateCheckInProgress) return
         updateCheckInProgress = true
-        phoneTransferExecutor.execute {
+        executePhoneTask(onRejected = {
+            updateCheckInProgress = false
+            if (manual) toast("后台任务繁忙，暂时无法检查更新")
+        }) {
             try {
-                val request = Request.Builder().url("https://charlen.top/api/v1/releases/android").get().build()
+                val request = Request.Builder().url("https://62.234.27.86/api/v1/releases/android").get().build()
                 val release = http.newBuilder().readTimeout(12, TimeUnit.SECONDS).build().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) throw java.io.IOException("更新服务暂不可用（${response.code}）")
                     JSONObject(response.body?.string().orEmpty())
@@ -220,8 +363,10 @@ class MainActivity : AppCompatActivity() {
                 val currentName = packageInfo.versionName ?: "1.0.0"
                 val currentCode = if (Build.VERSION.SDK_INT >= 28) packageInfo.longVersionCode else packageInfo.versionCode.toLong()
                 val hasUpdate = latestName.isNotBlank() && latestCode > currentCode
+                val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+                if (hasUpdate && !manual && prefs.getString("dismissedAndroidUpdateVersion", "") == latestName) return@executePhoneTask
                 main {
-                    if (hasUpdate) showAndroidUpdateDialog(release)
+                    if (hasUpdate) showAndroidUpdateDialog(release, latestName, currentName, currentCode)
                     else if (manual) AlertDialog.Builder(this).setTitle("已是最新版本")
                         .setMessage("Nearlink $currentName 已是最新版本。")
                         .setPositiveButton("确定", null).show()
@@ -232,13 +377,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showAndroidUpdateDialog(release: JSONObject) {
+    private fun showAndroidUpdateDialog(release: JSONObject, latestName: String, currentName: String, currentCode: Long) {
         if (isFinishing || isDestroyed) return
-        val notes = release.optString("notes").ifBlank { "现在下载并安装更新吗？" }
+        val notes = release.optString("notes").takeUnless { it == "Nearlink $latestName 已发布。" }.orEmpty()
+        val message = buildString {
+            if (notes.isNotBlank()) appendLine(notes)
+            append("当前版本：$currentName（${currentCode}）\n最新版本：$latestName（${release.optLong("versionCode")}）\n现在下载并安装更新吗？")
+        }
         AlertDialog.Builder(this)
             .setTitle("Nearlink 有新版本 ${release.optString("version")}")
-            .setMessage(notes)
-            .setNegativeButton("稍后", null)
+            .setMessage(message)
+            .setNegativeButton("稍后") { _, _ ->
+                getSharedPreferences("nearlink", MODE_PRIVATE).edit()
+                    .putString("dismissedAndroidUpdateVersion", latestName).apply()
+            }
             .setPositiveButton("下载并更新") { _, _ -> downloadAndroidUpdate(release) }
             .show()
     }
@@ -255,10 +407,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val url = release.optString("downloadUrl")
-        val uri = try { Uri.parse("https://charlen.top").buildUpon().encodedPath(url).build() } catch (_: Exception) { null }
-        if (uri == null || uri.scheme != "https" || uri.host != "charlen.top") { toast("更新下载地址无效"); return }
+        val uri = try { Uri.parse("https://62.234.27.86").buildUpon().encodedPath(url).build() } catch (_: Exception) { null }
+        if (uri == null || uri.scheme != "https" || uri.host != "62.234.27.86") { toast("更新下载地址无效"); return }
         toast("正在下载 Nearlink 更新…")
-        phoneTransferExecutor.execute {
+        executePhoneTask {
             try {
                 val request = Request.Builder().url(uri.toString()).get().build()
                 val apk = File(cacheDir, "updates/Nearlink-Android.apk")
@@ -398,10 +550,21 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         destroyed = true
         handler.removeCallbacks(updateCheckRunnable)
+        handler.removeCallbacks(stopNearbyScanRunnable)
         discoveryThread?.interrupt()
+        discoveryNetworkCallback?.let { callback ->
+            try { (getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).unregisterNetworkCallback(callback) } catch (_: Exception) { }
+        }
+        activeDiscoverySockets.forEach { try { it.close() } catch (_: Exception) { } }
         phoneServerThread?.interrupt()
         try { phoneServer?.close() } catch (_: Exception) { }
+        activeDesktopTransferCalls.forEach { try { it.cancel() } catch (_: Exception) { } }
+        activePhoneTransfers.values.forEach { try { it.activeSocket?.close() } catch (_: Exception) { } }
+        activePhoneServerClients.forEach { try { it.close() } catch (_: Exception) { } }
+        activePhoneOutboundSockets.forEach { try { it.close() } catch (_: Exception) { } }
         phoneTransferExecutor.shutdownNow()
+        phoneServerExecutor.shutdownNow()
+        socketDeadlineExecutor.shutdownNow()
         multicastLock?.let { if (it.isHeld) it.release() }
         sockets.values.forEach { it.close(1000, "app closed") }
         sockets.clear()
@@ -447,6 +610,7 @@ class MainActivity : AppCompatActivity() {
                     selectedPairedPhoneIds.clear()
                 }
                     page = nextPage
+                    if (nextPage == "连接") beginNearbySearch(clearResults = true, refreshUi = false)
                     render()
                 }
                 true
@@ -622,7 +786,7 @@ class MainActivity : AppCompatActivity() {
         val pageContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(pageContent)
         host.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        sectionHeader(pageContent, "正在搜索附近的设备", "同一局域网中的电脑和手机会显示在这里")
+        sectionHeader(pageContent, "附近设备", "同一局域网中的电脑和手机会显示在这里")
         if (externalUris.isNotEmpty()) {
             val pending = card()
             pending.addView(label("从其他应用打开了 ${externalUris.size} 个文件", 16, primaryText, true))
@@ -632,6 +796,15 @@ class MainActivity : AppCompatActivity() {
         }
         val discovered = nearbyDesktops.values.sortedBy { it.name.lowercase() }
         val peers = nearbyPhones.values.filter { it.id != phoneId }.sortedBy { it.name.lowercase() }
+        val radarDevices = buildList {
+            discovered.forEach { peer ->
+                val paired = devices.any { it.deviceId == peer.id }
+                add(RadarDevice(peer.id, peer.name, isPhone = false, paired = paired, pending = pairingDesktopIds.contains(peer.id)))
+            }
+            peers.forEach { peer ->
+                add(RadarDevice(peer.id, peer.name, isPhone = true, paired = isPhoneTrusted(peer.id), pending = pairingPhoneIds.contains(peer.id)))
+            }
+        }
         val radar = card().apply {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(16), dp(12), dp(14))
@@ -640,73 +813,45 @@ class MainActivity : AppCompatActivity() {
                 cornerRadius = dp(22).toFloat()
                 setStroke(dp(1), outline)
             }
-            addView(NearbyRadarView(this@MainActivity, darkMode, discovered.size + peers.size), LinearLayout.LayoutParams(-1, dp(216)))
-            addView(label(
-                if (discovered.isEmpty() && peers.isEmpty()) "正在搜索附近的设备" else "发现 ${discovered.size + peers.size} 台附近设备",
-                15, primaryText, true
-            ).apply { gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(3)) })
-            addView(label("同一局域网内，电脑和手机都可以直接连接", 12, secondaryText).apply { gravity = Gravity.CENTER })
-        }
-        pageContent.addView(radar, marginBottom(14))
-        if (discovered.isEmpty() && peers.isEmpty()) {
-            pageContent.addView(label("请确认设备已打开 Nearlink，并连接同一 Wi-Fi。", 13, secondaryText).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(0), dp(12), dp(14))
-            })
-        } else discovered.forEach { peer ->
-            val pairedIndex = devices.indexOfFirst { it.deviceId == peer.id }
-            val box = card()
-            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            row.addView(label(if (pairedIndex >= 0 && sockets.containsKey(devices[pairedIndex].url)) "●" else "○", 18,
-                if (pairedIndex >= 0 && sockets.containsKey(devices[pairedIndex].url)) 0xff46a874.toInt() else 0xff7b8794.toInt()).apply { setPadding(0, 0, dp(12), 0) })
-            row.addView(label("${peer.name} · 电脑", 16, primaryText, true), LinearLayout.LayoutParams(0, -2, 1f))
-            box.addView(row)
-            val action = MaterialButton(this).apply {
-                isAllCaps = false
-                val pending = pairingDesktopIds.contains(peer.id)
-                text = when {
-                    pending -> "等待电脑确认…"
-                    pairedIndex >= 0 -> "打开传输"
-                    else -> "申请配对连接"
-                }
-                isEnabled = !pending
-                setOnClickListener {
+            val radarView = NearbyRadarView(this@MainActivity, darkMode, radarDevices) { target ->
+                if (target.pending) return@NearbyRadarView
+                if (target.isPhone) {
+                    val peer = nearbyPhones[target.id] ?: return@NearbyRadarView
+                    if (target.paired) {
+                        if (externalUris.isNotEmpty()) sendExternalFilesToPhone(peer)
+                        else { selectedPhoneId = peer.id; page = "传输"; render() }
+                    } else requestPhonePair(peer)
+                } else {
+                    val peer = nearbyDesktops[target.id] ?: return@NearbyRadarView
+                    val pairedIndex = devices.indexOfFirst { it.deviceId == peer.id }
                     if (pairedIndex >= 0) {
                         if (externalUris.isNotEmpty()) sendExternalFilesToDesktop(pairedIndex)
                         else { selectedPhoneId = null; selected = pairedIndex; page = "传输"; render() }
                     } else requestDesktopPair(peer)
                 }
             }
-            box.addView(action, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(10) })
-            pageContent.addView(box, marginBottom(10))
+            radarView.setScanning(nearbyScanning)
+            addView(radarView, LinearLayout.LayoutParams(-1, dp(216)))
+            val summary = when {
+                nearbyScanning && radarDevices.isEmpty() -> "正在搜索附近设备…"
+                nearbyScanning -> "找到 ${radarDevices.size} 台设备 · 点击设备继续"
+                radarDevices.isEmpty() -> "本次没有发现设备"
+                else -> "发现 ${radarDevices.size} 台设备 · 点击设备继续"
+            }
+            addView(label(summary, 15, primaryText, true).apply { gravity = Gravity.CENTER; setPadding(0, dp(4), 0, dp(3)) })
+            addView(label("点击已配对设备打开传输，或向新设备申请配对", 12, secondaryText).apply { gravity = Gravity.CENTER })
         }
-        peers.forEach { peer ->
-            val box = card()
-            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-            row.addView(label("●", 18, 0xff46a874.toInt()).apply { setPadding(0, 0, dp(12), 0) })
-            val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            names.addView(label("${peer.name} · 手机", 16, primaryText, true))
-            names.addView(label(if (isPhoneTrusted(peer.id)) "已配对 · 手机直连" else "手机直连 · 可申请配对", 13, secondaryText).apply { setPadding(0, dp(4), 0, 0) })
-            row.addView(names, LinearLayout.LayoutParams(0, -2, 1f))
-            box.addView(row)
-            val pending = pairingPhoneIds.contains(peer.id)
-            box.addView(MaterialButton(this).apply {
-                isAllCaps = false
-                text = when {
-                    pending -> "等待对方确认…"
-                    isPhoneTrusted(peer.id) -> "打开传输"
-                    else -> "申请配对连接"
-                }
-                isEnabled = !pending
-                setOnClickListener {
-                    if (isPhoneTrusted(peer.id)) {
-                        if (externalUris.isNotEmpty()) sendExternalFilesToPhone(peer)
-                        else { selectedPhoneId = peer.id; page = "传输"; render() }
-                    } else requestPhonePair(peer)
-                }
-            }, LinearLayout.LayoutParams(-1, dp(46)).apply { topMargin = dp(9) })
-            pageContent.addView(box, marginBottom(10))
+        pageContent.addView(radar, marginBottom(14))
+        if (radarDevices.isEmpty()) {
+            pageContent.addView(label("请确认设备已打开 Nearlink，并连接同一 Wi-Fi。", 13, secondaryText).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(0), dp(12), dp(14))
+            })
         }
+        if (!nearbyScanning) pageContent.addView(MaterialButton(this).apply {
+            text = "重新搜索附近设备"; isAllCaps = false
+            setOnClickListener { beginNearbySearch(clearResults = true) }
+        }, marginBottom(12))
         pageContent.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = "手动添加（扫码连接）"; isAllCaps = false
             setOnClickListener {
@@ -808,13 +953,23 @@ class MainActivity : AppCompatActivity() {
             box.addView(row)
             pageContent.addView(box, marginBottom(10))
         }
-        if (deviceEditMode) pageContent.addView(bulkRemoveButton, marginBottom(14))
+        if (deviceEditMode) {
+            pageContent.addView(bulkRemoveButton, marginBottom(14))
+            // Rendering can be triggered by status refreshes while edit mode is
+            // active. Recompute from the retained selection so the button does
+            // not reset to a disabled zero-count state after the view rebuilds.
+            refreshBulkRemoveButton()
+        }
     }
 
     private fun requestDesktopPair(peer: NearbyDesktop) {
         if (!pairingDesktopIds.add(peer.id)) return
         render()
-        phoneTransferExecutor.execute {
+        executePhoneTask(onRejected = {
+            pairingDesktopIds.remove(peer.id)
+            render()
+            toast("后台任务繁忙，请稍后重新申请配对")
+        }) {
             try {
                 val localAddress = localWifiAddress() ?: throw java.io.IOException("无法获取手机 Wi-Fi 地址，请确认已连接局域网")
                 val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
@@ -822,14 +977,16 @@ class MainActivity : AppCompatActivity() {
                 val localToken = prefs.getString(tokenKey, null) ?: newPeerToken().also {
                     prefs.edit().putString(tokenKey, it).apply()
                 }
+                if (peer.fingerprint.length != 64) throw java.io.IOException("电脑没有有效的安全身份，请重新搜索设备")
                 val body = JSONObject()
                     .put("deviceId", phoneId)
                     .put("name", currentDeviceName())
                     .put("token", localToken)
-                    .put("baseUrl", "http://$localAddress:51463")
+                    .put("baseUrl", "https://$localAddress:51463")
+                    .put("fingerprint", phoneTlsIdentity.fingerprint)
                     .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
                 val request = Request.Builder().url("${peer.url.trimEnd('/')}/api/pair/request").post(body).build()
-                val paired = http.newCall(request).execute().use { response ->
+                val paired = lanHttpClient(45, pinnedFingerprint = peer.fingerprint).newCall(request).execute().use { response ->
                     if (!response.isSuccessful) throw java.io.IOException(when (response.code) {
                         403 -> "对方尚未接受配对请求"
                         429 -> "请求太频繁，请稍后再试"
@@ -839,7 +996,7 @@ class MainActivity : AppCompatActivity() {
                     val deviceId = result.optString("deviceId")
                     val token = result.optString("token")
                     if (deviceId != peer.id || token.isBlank()) throw java.io.IOException("电脑返回的配对信息无效")
-                    Desktop(peer.url, token, result.optString("name", peer.name), phoneId, peer.id)
+                    Desktop(peer.url, token, result.optString("name", peer.name), phoneId, peer.id, peer.fingerprint)
                 }
                 main {
                     pairingDesktopIds.remove(peer.id)
@@ -862,15 +1019,22 @@ class MainActivity : AppCompatActivity() {
     private fun requestPhonePair(peer: NearbyPhone) {
         if (!pairingPhoneIds.add(peer.id)) return
         render()
-        phoneTransferExecutor.execute {
+        executePhoneTask(onRejected = {
+            pairingPhoneIds.remove(peer.id)
+            render()
+            toast("后台任务繁忙，请稍后重新申请配对")
+        }) {
             try {
                 val request = JSONObject().put("type", "pair").put("id", UUID.randomUUID().toString())
                     .put("fromId", phoneId).put("fromName", currentDeviceName()).put("toId", peer.id)
+                    .put("pairKey", newPeerToken())
                 sendPhonePacket(peer, request, null, null)
                 val trusted = getSharedPreferences("nearlink", MODE_PRIVATE)
                     .getStringSet("trustedPhoneIds", emptySet()).orEmpty().toMutableSet()
                 trusted.add(peer.id)
                 getSharedPreferences("nearlink", MODE_PRIVATE).edit().putStringSet("trustedPhoneIds", trusted).apply()
+                saveTrustedPhoneFingerprint(peer.id, peer.fingerprint)
+                saveTrustedPhonePairKey(peer.id, request.getString("pairKey"))
                 saveTrustedPhoneName(peer.id, peer.name)
                 main {
                     pairingPhoneIds.remove(peer.id)
@@ -886,7 +1050,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isPhoneTrusted(id: String): Boolean = getSharedPreferences("nearlink", MODE_PRIVATE)
-        .getStringSet("trustedPhoneIds", emptySet()).orEmpty().contains(id)
+        .getStringSet("trustedPhoneIds", emptySet()).orEmpty().contains(id) &&
+        !trustedPhoneFingerprint(id).isNullOrBlank() && !trustedPhonePairKey(id).isNullOrBlank()
 
     private fun localWifiAddress(): String? {
         val address = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager).connectionInfo.ipAddress
@@ -1018,6 +1183,38 @@ class MainActivity : AppCompatActivity() {
         }
         host.addView(back, marginBottom(6))
         sectionHeader(host, peer.name, "手机直连 · 消息和文件不会经过电脑")
+        activePhoneTransfers.values.filter { it.peer.id == peer.id }.sortedBy { it.id }.forEach { transfer ->
+            val box = card()
+            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            val status = label("${transfer.name} · ${transfer.status}", 13, primaryText, true)
+            transfer.statusView = status
+            row.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+            val action = MaterialButton(this).apply {
+                text = when {
+                    transfer.status == "已完成" -> "移除"
+                    transfer.status.startsWith("已暂停") || transfer.status.startsWith("发送失败") -> if (transfer.peer.transferVersion >= 2) "继续" else "重新发送"
+                    else -> "暂停"
+                }
+                isAllCaps = false
+                setOnClickListener {
+                    if (transfer.status == "已完成") {
+                        activePhoneTransfers.remove(transfer.id)
+                        render()
+                    } else controlPhoneTransfer(transfer)
+                }
+            }
+            transfer.actionView = action
+            row.addView(action)
+            box.addView(row)
+            val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                isIndeterminate = transfer.status == "正在准备"
+                progress = if (transfer.size > 0) ((transfer.completedBytes.coerceIn(0, transfer.size) * 1000) / transfer.size).toInt() else 0
+            }
+            transfer.progressView = progress
+            box.addView(progress, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(6) })
+            host.addView(box, marginBottom(8))
+        }
         val historyScroll = ScrollView(this).apply { clipToPadding = false; isFillViewport = true }
         val history = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         historyScroll.addView(history)
@@ -1074,6 +1271,123 @@ class MainActivity : AppCompatActivity() {
         host.addView(compose, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(4) })
     }
 
+    private fun updatePhoneTransferUi(transfer: PhoneFileTransfer) {
+        main {
+            transfer.statusView?.text = "${transfer.name} · ${transfer.status}"
+            transfer.progressView?.apply {
+                isIndeterminate = transfer.status == "正在准备"
+                progress = if (transfer.size > 0) ((transfer.completedBytes.coerceIn(0, transfer.size) * 1000) / transfer.size).toInt() else 0
+            }
+            transfer.actionView?.apply {
+                text = when {
+                    transfer.status == "已完成" -> "移除"
+                    transfer.status.startsWith("已暂停") || transfer.status.startsWith("发送失败") -> if (transfer.peer.transferVersion >= 2) "继续" else "重新发送"
+                    else -> "暂停"
+                }
+            }
+        }
+    }
+
+    private fun controlPhoneTransfer(transfer: PhoneFileTransfer) {
+        if (transfer.status.startsWith("已暂停") || transfer.status.startsWith("发送失败")) {
+            startPhoneTransfer(transfer)
+            return
+        }
+        if (transfer.status == "已完成") return
+        transfer.cancelled.set(true)
+        transfer.status = "正在暂停"
+        updatePhoneTransferUi(transfer)
+        try { transfer.activeSocket?.close() } catch (_: Exception) { }
+    }
+
+    private fun startPhoneTransfer(transfer: PhoneFileTransfer) {
+        if (!transfer.runGate.tryStart()) return
+        val rotateIfAlreadyCompleted = !transfer.receiverStateObserved
+        transfer.cancelled.set(false)
+        transfer.status = "正在准备"
+        updatePhoneTransferUi(transfer)
+        main { if (selectedPhoneId == transfer.peer.id) render() }
+        executePhoneTask(onRejected = {
+            transfer.runGate.finish()
+            transfer.receiverStateObserved = false
+            transfer.status = "发送失败：后台队列已满，请稍后重试"
+            updatePhoneTransferUi(transfer)
+        }) {
+            try {
+                val resumable = transfer.peer.transferVersion >= 2
+                val receipt = if (resumable) {
+                    sendResumablePhoneFile(transfer.peer, transfer.uri, transfer.name, transfer.contentType, transfer.size,
+                        transfer, rotateIfAlreadyCompleted)
+                } else {
+                    ensurePhoneTransferActive(transfer)
+                    val sha256 = hashPhoneTransferSource(transfer.uri, transfer.size, transfer)
+                    contentResolver.openInputStream(transfer.uri)?.use { stream ->
+                        val time = System.currentTimeMillis()
+                        val item = JSONObject().put("type", "file").put("id", transfer.id).put("fromId", phoneId)
+                            .put("fromName", currentDeviceName()).put("toId", transfer.peer.id).put("name", transfer.name)
+                            .put("contentType", transfer.contentType).put("size", transfer.size).put("sha256", sha256)
+                            .put("time", time)
+                        sendPhonePacket(transfer.peer, item, stream, transfer.size, transfer)
+                        PhoneTransferReceipt(transfer.id, time)
+                    } ?: throw java.io.IOException("无法读取文件")
+                }
+                if (transfer.cancelled.get() && transfer.status != "已完成")
+                    throw java.util.concurrent.CancellationException("传输已暂停")
+                if (!resumable) {
+                    PhoneTransferFinalizer(
+                        persistOutgoingHistory = {
+                            appendPhoneHistory(transfer.peer.id, JSONObject().put("id", receipt.transferId).put("kind", "file")
+                                .put("from", currentDeviceName()).put("name", transfer.name).put("contentType", transfer.contentType)
+                                .put("size", transfer.size).put("time", receipt.time).put("outgoing", true), durable = true)
+                        },
+                        removeResumeJournal = { },
+                        markCompleted = {
+                            transfer.completedBytes = transfer.size
+                            transfer.status = "已完成"
+                        }
+                    ).commit()
+                } else {
+                    transfer.completedBytes = transfer.size
+                    transfer.status = "已完成"
+                }
+            } catch (error: Exception) {
+                transfer.status = if (transfer.cancelled.get() || error is java.util.concurrent.CancellationException) {
+                    if (transfer.peer.transferVersion >= 2) "已暂停" else "已暂停，继续时从头发送"
+                } else "发送失败：${error.message ?: "无法连接设备"}"
+            } finally {
+                transfer.runGate.finish()
+                transfer.activeSocket = null
+                updatePhoneTransferUi(transfer)
+                main { if (selectedPhoneId == transfer.peer.id) render() }
+            }
+        }
+    }
+
+    private fun ensurePhoneTransferActive(transfer: PhoneFileTransfer?) {
+        if (destroyed) throw java.util.concurrent.CancellationException("应用已关闭")
+        if (Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("后台任务已中断")
+        if (transfer?.cancelled?.get() == true) throw java.util.concurrent.CancellationException("传输已暂停")
+    }
+
+    private fun sleepForTransferRetry(delayMillis: Long, routeGeneration: Long? = null) {
+        var remaining = delayMillis
+        while (remaining > 0) {
+            if (destroyed || Thread.currentThread().isInterrupted)
+                throw java.util.concurrent.CancellationException("后台传输已停止")
+            if (routeGeneration != null && discoveryNetworkGeneration != routeGeneration) return
+            try {
+                val sleepMillis = minOf(remaining, 250L)
+                Thread.sleep(sleepMillis)
+                remaining -= sleepMillis
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.util.concurrent.CancellationException("后台传输已中断").also { it.initCause(interrupted) }
+            }
+        }
+        if (destroyed || Thread.currentThread().isInterrupted)
+            throw java.util.concurrent.CancellationException("后台传输已停止")
+    }
+
     private fun showImagePreview(source: ImageView, fileName: String) {
         if (source.drawable == null) return
         val dialog = android.app.Dialog(this)
@@ -1088,10 +1402,52 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { dialog.dismiss() }
         })
         page.addView(titleBar)
+        val ink = DrawingOverlayView(this) { dialog.dismiss() }
+        val palette = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(4), dp(12), dp(8)) }
+        val inkColors = listOf(Color.RED, 0xffff9800.toInt(), Color.YELLOW, 0xff36c275.toInt(), 0xff3478f6.toInt(), Color.WHITE, Color.BLACK)
+        val colorButtons = mutableListOf<Pair<View, Int>>()
+        var eraserButton: TextView? = null
+        inkColors.forEach { color ->
+            val swatch = View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(color)
+                    setStroke(dp(if (color == Color.RED) 3 else 1), if (color == Color.RED) 0xff76a7ff.toInt() else 0xff89909d.toInt())
+                }
+                setOnClickListener {
+                    ink.setBrushColor(color)
+                    ink.setEraserEnabled(false)
+                    eraserButton?.apply { text = "橡皮擦"; setTextColor(0xffc5cad2.toInt()); setBackgroundColor(Color.TRANSPARENT) }
+                    colorButtons.forEach { (button, buttonColor) ->
+                        button.background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.OVAL
+                            setColor(buttonColor)
+                            setStroke(dp(if (buttonColor == color) 3 else 1), if (buttonColor == color) 0xff76a7ff.toInt() else 0xff89909d.toInt())
+                        }
+                    }
+                }
+            }
+            colorButtons.add(swatch to color)
+            palette.addView(swatch, LinearLayout.LayoutParams(dp(30), dp(30)).apply { rightMargin = dp(8) })
+        }
+        eraserButton = TextView(this).apply {
+            text = "橡皮擦"; gravity = Gravity.CENTER; textSize = 13f; setTextColor(0xffc5cad2.toInt()); setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener {
+                val enabled = !ink.isEraserEnabled()
+                ink.setEraserEnabled(enabled)
+                text = if (enabled) "✓ 橡皮擦" else "橡皮擦"
+                setTextColor(if (enabled) Color.WHITE else 0xffc5cad2.toInt())
+                setBackgroundColor(if (enabled) 0xff315ea8.toInt() else Color.TRANSPARENT)
+            }
+        }
+        palette.addView(eraserButton, LinearLayout.LayoutParams(-2, dp(40)))
+        page.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(palette, ViewGroup.LayoutParams(-2, -2))
+        }, LinearLayout.LayoutParams(-1, -2))
         val stage = FrameLayout(this).apply { setBackgroundColor(0xff111318.toInt()) }
         val enlarged = ImageView(this).apply { setImageDrawable(source.drawable); scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = fileName }
         stage.addView(enlarged, FrameLayout.LayoutParams(-1, -1))
-        val ink = DrawingOverlayView(this) { dialog.dismiss() }
         stage.addView(ink, FrameLayout.LayoutParams(-1, -1))
         page.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
         val actions = LinearLayout(this).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(12)) }
@@ -1126,8 +1482,8 @@ class MainActivity : AppCompatActivity() {
         val text = input.text?.toString()?.trim().orEmpty()
         if (text.isBlank()) return
         val item = JSONObject().put("type", "message").put("id", UUID.randomUUID().toString()).put("fromId", phoneId).put("fromName", currentDeviceName()).put("toId", peer.id).put("text", text).put("time", System.currentTimeMillis())
-        phoneTransferExecutor.execute {
-            try { sendPhonePacket(peer, item, null, null); appendPhoneHistory(peer.id, JSONObject(item.toString()).put("kind", "message").put("from", currentDeviceName()).put("outgoing", true)); main { if (selectedPhoneId == peer.id) render() } }
+        executePhoneTask {
+            try { sendPhoneRequestWithRetry(peer, item); appendPhoneHistory(peer.id, JSONObject(item.toString()).put("kind", "message").put("from", currentDeviceName()).put("outgoing", true)); main { if (selectedPhoneId == peer.id) render() } }
             catch (e: Exception) { toast("发送失败：${e.message ?: "无法连接设备"}") }
         }
     }
@@ -1196,7 +1552,14 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().putStringSet("trustedPhoneIds", trusted).apply()
                 val trustedNames = try { JSONObject(prefs.getString("trustedPhoneNames", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
                 phoneIds.forEach { trustedNames.remove(it) }
-                prefs.edit().putString("trustedPhoneNames", trustedNames.toString()).apply()
+                val fingerprints = try { JSONObject(prefs.getString("trustedPhoneFingerprints", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+                val pairKeys = try { JSONObject(prefs.getString("trustedPhonePairKeys", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+                phoneIds.forEach { fingerprints.remove(it); pairKeys.remove(it) }
+                val editor = prefs.edit().putString("trustedPhoneNames", trustedNames.toString())
+                    .putString("trustedPhoneFingerprints", fingerprints.toString())
+                    .putString("trustedPhonePairKeys", pairKeys.toString())
+                computers.forEach { editor.remove("peerToken:${it.deviceId}") }
+                editor.apply()
                 savePhoneHistories()
                 if (selectedPhoneId?.let(phoneIds::contains) == true) {
                     selectedPhoneId = null
@@ -1223,9 +1586,36 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("trustedPhoneNames", names.toString()).apply()
     }
 
+    private fun trustedPhoneFingerprint(id: String): String? = try {
+        JSONObject(getSharedPreferences("nearlink", MODE_PRIVATE).getString("trustedPhoneFingerprints", "{}") ?: "{}")
+            .optString(id).takeIf(String::isNotBlank)
+    } catch (_: Exception) { null }
+
+    private fun saveTrustedPhoneFingerprint(id: String, fingerprint: String) {
+        if (fingerprint.length != 64 || !fingerprint.all { it.digitToIntOrNull(16) != null }) return
+        val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+        val pins = try { JSONObject(prefs.getString("trustedPhoneFingerprints", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+        pins.put(id, fingerprint.uppercase())
+        prefs.edit().putString("trustedPhoneFingerprints", pins.toString()).apply()
+    }
+
+    private fun trustedPhonePairKey(id: String): String? = try {
+        JSONObject(getSharedPreferences("nearlink", MODE_PRIVATE).getString("trustedPhonePairKeys", "{}") ?: "{}")
+            .optString(id).takeIf(String::isNotBlank)
+    } catch (_: Exception) { null }
+
+    private fun saveTrustedPhonePairKey(id: String, key: String) {
+        if (!key.matches(Regex("[A-Za-z0-9_-]{40,48}"))) return
+        val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+        val keys = try { JSONObject(prefs.getString("trustedPhonePairKeys", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+        keys.put(id, key)
+        prefs.edit().putString("trustedPhonePairKeys", keys.toString()).apply()
+    }
+
     private fun approvePhonePeer(peer: NearbyPhone): Boolean {
         val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
-        if (prefs.getStringSet("trustedPhoneIds", emptySet()).orEmpty().contains(peer.id)) return true
+        if (prefs.getStringSet("trustedPhoneIds", emptySet()).orEmpty().contains(peer.id) &&
+            !trustedPhoneFingerprint(peer.id).isNullOrBlank() && !trustedPhonePairKey(peer.id).isNullOrBlank()) return true
         val gate = CountDownLatch(1)
         val existing = pendingPhoneApprovals.putIfAbsent(peer.id, gate)
         if (existing != null) return existing.await(60, java.util.concurrent.TimeUnit.SECONDS) &&
@@ -1240,6 +1630,7 @@ class MainActivity : AppCompatActivity() {
                     val accepted = prefs.getStringSet("trustedPhoneIds", emptySet()).orEmpty().toMutableSet()
                     accepted.add(peer.id)
                     prefs.edit().putStringSet("trustedPhoneIds", accepted).apply()
+                    saveTrustedPhoneFingerprint(peer.id, peer.fingerprint)
                     saveTrustedPhoneName(peer.id, peer.name)
                     gate.countDown()
                 }
@@ -1256,41 +1647,378 @@ class MainActivity : AppCompatActivity() {
         val peer = selectedPhoneId?.let { nearbyPhones[it] } ?: return upload(uri)
         val name = queryName(uri) ?: "文件"
         val size = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-        if (size <= 0L || size > 1024L * 1024 * 1024) { toast("文件大小无效或超过 1 GB"); return }
+        if (size < 0L || size > 1024L * 1024 * 1024) { toast("文件大小无效或超过 1 GB"); return }
         val type = contentResolver.getType(uri) ?: "application/octet-stream"
-        phoneTransferExecutor.execute {
-            try {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    val item = JSONObject().put("type", "file").put("id", UUID.randomUUID().toString()).put("fromId", phoneId).put("fromName", currentDeviceName()).put("toId", peer.id).put("name", name).put("contentType", type).put("size", size).put("time", System.currentTimeMillis())
-                    sendPhonePacket(peer, item, stream, size)
-                } ?: throw java.io.IOException("无法读取文件")
-                val record = JSONObject().put("id", UUID.randomUUID().toString()).put("kind", "file").put("from", currentDeviceName()).put("name", name).put("contentType", type).put("size", size).put("outgoing", true)
-                appendPhoneHistory(peer.id, record); main { if (selectedPhoneId == peer.id) render() }
-            } catch (e: Exception) { toast("发送失败：${e.message ?: "无法连接设备"}") }
+        val transfer = PhoneFileTransfer(UUID.randomUUID().toString(), peer, uri, name, type, size)
+        activePhoneTransfers[transfer.id] = transfer
+        startPhoneTransfer(transfer)
+    }
+
+    private data class PhoneOutgoingTransfer(
+        val id: String,
+        val time: Long,
+        val fromName: String,
+        val reusedJournal: Boolean
+    )
+
+    private open class PermanentTransferException(message: String) : java.io.IOException(message)
+    private class DesktopTransferRejectedException(message: String) : PermanentTransferException(message)
+
+    private fun sendResumablePhoneFile(
+        peer: NearbyPhone,
+        uri: Uri,
+        name: String,
+        contentType: String,
+        size: Long,
+        progress: PhoneFileTransfer? = null,
+        rotateIfAlreadyCompleted: Boolean = false
+    ): PhoneTransferReceipt {
+        val sha256 = hashPhoneTransferSource(uri, size, progress)
+        val journalKey = phoneTransferJournalKey(peer.id, name, contentType, size, sha256)
+        val lock = phoneUploadLocks[(journalKey.hashCode() and Int.MAX_VALUE) % phoneUploadLocks.size]
+        return synchronized(lock) {
+            val receipt = sendResumablePhoneFileLocked(peer, uri, name, contentType, size, sha256,
+                journalKey, legacyPhoneTransferJournalKey(peer.id, uri.toString(), name, contentType, size, sha256),
+                progress, rotateIfAlreadyCompleted)
+            ensurePhoneTransferActive(progress)
+            PhoneTransferFinalizer(
+                persistOutgoingHistory = {
+                    appendPhoneHistory(peer.id, JSONObject().put("id", receipt.transferId).put("kind", "file")
+                        .put("from", currentDeviceName()).put("name", name).put("contentType", contentType)
+                        .put("size", size).put("time", receipt.time).put("outgoing", true), durable = true)
+                },
+                removeResumeJournal = {
+                    if (receipt.resumeJournalKey != null && !removePhoneTransfer(receipt.resumeJournalKey, receipt.transferId))
+                        throw java.io.IOException("无法保存已完成的传输状态；请重试")
+                },
+                markCompleted = {
+                    progress?.completedBytes = size
+                    progress?.status = "已完成"
+                }
+            ).commit()
+            receipt
         }
     }
 
-    private fun sendPhonePacket(peer: NearbyPhone, header: JSONObject, stream: InputStream?, size: Long?) {
-        Socket().use { socket ->
-            socket.connect(java.net.InetSocketAddress(peer.address, peer.port), 5000); socket.soTimeout = if (header.optString("type") == "pair") 65000 else 15000
-            val output = DataOutputStream(socket.getOutputStream()); val bytes = header.toString().toByteArray(Charsets.UTF_8)
-            output.writeInt(bytes.size); output.write(bytes)
-            if (stream != null && size != null) { val buffer = ByteArray(64 * 1024); var remaining = size; while (remaining > 0) { val n = stream.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt()); if (n < 0) throw java.io.IOException("文件读取提前结束"); output.write(buffer, 0, n); remaining -= n }; output.flush() }
-            val input = DataInputStream(socket.getInputStream()); val length = input.readInt(); if (length !in 1..8192) throw java.io.IOException("无效响应")
-            val response = ByteArray(length); input.readFully(response); val ack = JSONObject(String(response, Charsets.UTF_8))
-            if (!ack.optBoolean("ok")) throw java.io.IOException(ack.optString("error", "对方未接收"))
+    private fun hashPhoneTransferSource(uri: Uri, expectedSize: Long, progress: PhoneFileTransfer?): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var actualSize = 0L
+        contentResolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                ensurePhoneTransferActive(progress)
+                val count = input.read(buffer)
+                if (count < 0) break
+                actualSize += count
+                if (actualSize > expectedSize) throw java.io.IOException("文件发送期间大小发生变化")
+                digest.update(buffer, 0, count)
+            }
+        } ?: throw java.io.IOException("无法读取文件")
+        if (actualSize != expectedSize) throw java.io.IOException("文件发送期间大小发生变化")
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    private fun sendResumablePhoneFileLocked(
+        peer: NearbyPhone,
+        uri: Uri,
+        name: String,
+        contentType: String,
+        size: Long,
+        sha256: String,
+        journalKey: String,
+        legacyJournalKey: String,
+        progress: PhoneFileTransfer?,
+        rotateIfAlreadyCompleted: Boolean
+    ): PhoneTransferReceipt {
+        var journal = getOrCreatePhoneTransfer(journalKey, legacyJournalKey)
+        fun metadataFor(current: PhoneOutgoingTransfer) = JSONObject().put("protocolVersion", 2)
+            .put("transferId", current.id).put("fromId", phoneId).put("fromName", current.fromName)
+            .put("toId", peer.id).put("name", name).put("contentType", contentType).put("size", size)
+            .put("sha256", sha256).put("time", current.time)
+        var metadata = metadataFor(journal)
+        ensurePhoneTransferActive(progress)
+        progress?.status = "正在连接"; progress?.let(::updatePhoneTransferUi)
+        sendPhoneRequestWithRetry(peer, JSONObject(metadata.toString()).put("type", "file-start"), progress)
+        var status = sendPhoneRequestWithRetry(peer, JSONObject(metadata.toString()).put("type", "file-status"), progress)
+        var offset = status.optLong("offset", -1)
+        var completed = TransferOffsetRules.isCompletedStatus(offset, status.has("completed"),
+            status.optBoolean("completed", false), size)
+        if (!TransferOffsetRules.isValidStatus(offset, completed, size))
+            throw java.io.IOException("接收设备返回的断点位置无效")
+        progress?.receiverStateObserved = true
+        if (completed && journal.reusedJournal && rotateIfAlreadyCompleted) {
+            if (!removePhoneTransfer(journalKey, journal.id))
+                throw java.io.IOException("上次文件已送达，但无法更新续传记录；请稍后重试")
+            journal = getOrCreatePhoneTransfer(journalKey, legacyJournalKey)
+            metadata = metadataFor(journal)
+            sendPhoneRequestWithRetry(peer, JSONObject(metadata.toString()).put("type", "file-start"), progress)
+            status = sendPhoneRequestWithRetry(peer, JSONObject(metadata.toString()).put("type", "file-status"), progress)
+            offset = status.optLong("offset", -1)
+            completed = TransferOffsetRules.isCompletedStatus(offset, status.has("completed"),
+                status.optBoolean("completed", false), size)
+            if (!TransferOffsetRules.isValidStatus(offset, completed, size))
+                throw java.io.IOException("接收设备返回的断点位置无效")
         }
+        progress?.completedBytes = offset
+        progress?.status = "正在发送"; progress?.let(::updatePhoneTransferUi)
+
+        var source = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法读取文件")
+        try {
+            skipInputFully(source, offset)
+            while (offset < size) {
+                ensurePhoneTransferActive(progress)
+                val count = minOf(PhoneTransferStore.chunkLimit.toLong(), size - offset).toInt()
+                val bytes = ByteArray(count)
+                readExactly(source, bytes)
+                val currentOffset = offset
+                offset = PhoneSocketChunkSender(
+                    networkGeneration = { discoveryNetworkGeneration },
+                    sendChunk = { chunkOffset, chunk ->
+                        val header = JSONObject(metadata.toString()).put("type", "file-chunk")
+                            .put("offset", chunkOffset).put("chunkSize", chunk.size)
+                        sendPhonePacket(peer, header, chunk.inputStream(), chunk.size.toLong(), progress)
+                            .optLong("offset", -1)
+                    },
+                    queryOffset = {
+                        sendPhoneRequestWithRetry(peer,
+                            JSONObject(metadata.toString()).put("type", "file-status"), progress)
+                            .optLong("offset", -1)
+                    },
+                    ensureActive = { ensurePhoneTransferActive(progress) },
+                    isPermanentFailure = { it is PermanentTransferException || it is InvalidChunkStatusException },
+                    waitBeforeRetry = { delay, generation -> sleepForTransferRetry(delay, generation) },
+                    onOffsetAdvanced = { next ->
+                        offset = next
+                        progress?.completedBytes = next
+                        progress?.status = "正在发送"
+                        progress?.let(::updatePhoneTransferUi)
+                    }
+                ).send(currentOffset, bytes)
+                if (offset != currentOffset + count) {
+                    source.close()
+                    source = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法重新读取文件")
+                    skipInputFully(source, offset)
+                }
+            }
+        } finally { source.close() }
+
+        ensurePhoneTransferActive(progress)
+        if (!hashPhoneTransferSource(uri, size, progress).equals(sha256, ignoreCase = true))
+            throw PermanentTransferException("发送期间源文件内容发生变化；接收设备未提交文件")
+        sendPhoneRequestWithRetry(peer, JSONObject(metadata.toString()).put("type", "file-complete"), progress)
+        return PhoneTransferReceipt(journal.id, journal.time, journalKey)
+    }
+
+    private fun skipInputFully(input: InputStream, targetOffset: Long) {
+        val buffer = ByteArray(64 * 1024)
+        var skipped = 0L
+        while (skipped < targetOffset) {
+            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), targetOffset - skipped).toInt())
+            if (count < 0) throw java.io.IOException("文件读取提前结束")
+            skipped += count
+        }
+    }
+
+    private fun readExactly(input: InputStream, bytes: ByteArray) {
+        var offset = 0
+        while (offset < bytes.size) {
+            val count = input.read(bytes, offset, bytes.size - offset)
+            if (count < 0) throw java.io.IOException("文件读取提前结束")
+            offset += count
+        }
+    }
+
+    private fun phoneTransferJournalKey(peerId: String, name: String, type: String, size: Long, hash: String): String =
+        transferJournalKey("$peerId\n$name\n$type\n$size\n$hash")
+
+    private fun legacyPhoneTransferJournalKey(peerId: String, uri: String, name: String, type: String, size: Long, hash: String): String =
+        transferJournalKey("$peerId\n$uri\n$name\n$type\n$size\n$hash")
+
+    private fun transferJournalKey(identity: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun getOrCreatePhoneTransfer(key: String, legacyKey: String): PhoneOutgoingTransfer = synchronized(phoneTransferJournalLock) {
+        val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+        val journalKey = "phoneTransferJournal"
+        val snapshot = readTransferJournal(prefs, journalKey)
+        val journal = snapshot.journal
+        pruneTransferJournal(journal)
+        val existing = (journal.optJSONObject(key) ?: journal.optJSONObject(legacyKey))?.takeIf {
+            TransferJournalStore.isValidTransferId(it.optString("id")) && it.optLong("time", 0L) > 0L &&
+                it.optString("fromName").isNotBlank()
+        }
+        if (existing != null && key != legacyKey && !journal.has(key)) {
+            journal.remove(legacyKey)
+            journal.put(key, existing)
+        }
+        if (existing != null) {
+            val transfer = PhoneOutgoingTransfer(existing.getString("id"), existing.getLong("time"), existing.getString("fromName"), reusedJournal = true)
+            journal.put(key, JSONObject().put("id", transfer.id).put("time", transfer.time)
+                .put("updatedAt", System.currentTimeMillis()).put("fromName", transfer.fromName))
+            if (!commitTransferJournal(prefs, journalKey, snapshot, journal)) throw java.io.IOException("无法更新传输断点记录")
+            return@synchronized transfer
+        }
+        val transfer = PhoneOutgoingTransfer(UUID.randomUUID().toString().replace("-", ""), System.currentTimeMillis(), currentDeviceName(), reusedJournal = false)
+        journal.put(key, JSONObject().put("id", transfer.id).put("time", transfer.time)
+            .put("updatedAt", transfer.time).put("fromName", transfer.fromName))
+        pruneTransferJournal(journal)
+        if (!commitTransferJournal(prefs, journalKey, snapshot, journal)) throw java.io.IOException("无法保存传输断点记录")
+        transfer
+    }
+
+    private fun readTransferJournal(prefs: android.content.SharedPreferences, key: String): TransferJournalStore.Snapshot =
+        TransferJournalStore.read(prefs.getString(key, null), prefs.getString("$key.backup", null))
+
+    private fun commitTransferJournal(
+        prefs: android.content.SharedPreferences,
+        key: String,
+        snapshot: TransferJournalStore.Snapshot,
+        journal: JSONObject
+    ): Boolean {
+        val write = TransferJournalStore.prepareWrite(journal.toString())
+        val editor = prefs.edit().putString(key, write.primary)
+        write.backup?.let { editor.putString("$key.backup", it) }
+        return editor.commit()
+    }
+
+    private fun pruneTransferJournal(journal: JSONObject) {
+        val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
+        val keys = journal.keys().asSequence().toList()
+        for (key in keys) {
+            val item = journal.optJSONObject(key)
+            // Legacy sender records have no timestamp. Keep their transfer IDs
+            // once and migrate them on access rather than breaking resumptions.
+            if (item != null && item.optLong("updatedAt", item.optLong("time", 0L)) in 1 until cutoff) journal.remove(key)
+        }
+        if (journal.length() > 256) {
+            val oldest = journal.keys().asSequence().mapNotNull { key ->
+                val item = journal.optJSONObject(key) ?: return@mapNotNull null
+                key to item.optLong("updatedAt", item.optLong("time", Long.MAX_VALUE))
+            }.sortedBy { it.second }.take(journal.length() - 256).map { it.first }.toList()
+            oldest.forEach(journal::remove)
+        }
+    }
+
+    private fun removePhoneTransfer(key: String, id: String): Boolean = synchronized(phoneTransferJournalLock) {
+        val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+        val journalKey = "phoneTransferJournal"
+        val snapshot = readTransferJournal(prefs, journalKey)
+        val journal = snapshot.journal
+        TransferJournalStore.removeIfMatches(journal, key, id) { updated ->
+            commitTransferJournal(prefs, journalKey, snapshot, JSONObject(updated))
+        }
+    }
+
+    private fun sendPhoneRequestWithRetry(peer: NearbyPhone, header: JSONObject, progress: PhoneFileTransfer? = null): JSONObject {
+        return PhoneSocketRequestSender(
+            networkGeneration = { discoveryNetworkGeneration },
+            sendPacket = { sendPhonePacket(peer, header, null, null, progress) },
+            ensureActive = { ensurePhoneTransferActive(progress) },
+            isPermanentFailure = { it is PermanentTransferException },
+            waitBeforeRetry = ::sleepForTransferRetry
+        ).execute()
+    }
+
+    private fun sendPhonePacket(peer: NearbyPhone, header: JSONObject, stream: InputStream?, size: Long?, progress: PhoneFileTransfer? = null): JSONObject {
+        val requestType = header.optString("type")
+        ensurePhoneTransferActive(progress)
+        val routeSnapshot = awaitWifiRouteForTransfer(checkActive = { ensurePhoneTransferActive(progress) })
+        // Resolve the peer again for every retry: a Wi-Fi/AP handoff can change
+        // its LAN address while the transfer retains the original peer snapshot.
+        val currentPeer = nearbyPhones[peer.id]?.takeIf {
+            NearbyRouteFreshness.isCurrent(it.routeGeneration, it.lastSeen, discoveryNetworkGeneration, System.currentTimeMillis())
+        } ?: throw java.io.IOException("正在重新搜索附近的设备，请稍后重试")
+        val trustedFingerprint = trustedPhoneFingerprint(currentPeer.id)
+        if (requestType != "pair") {
+            val pairKey = trustedPhonePairKey(currentPeer.id)
+                ?: throw PermanentTransferException("该手机配对信息不完整，请移除设备后重新配对")
+            header.put("pairAuth", pairKey)
+        }
+        if (requestType == "pair") {
+            if (trustedFingerprint != null && !trustedFingerprint.equals(currentPeer.fingerprint, ignoreCase = true))
+                throw PermanentTransferException("设备安全身份已变化，请移除后重新配对")
+        } else if (trustedFingerprint.isNullOrBlank() || !trustedFingerprint.equals(currentPeer.fingerprint, ignoreCase = true)) {
+            throw PermanentTransferException("设备安全身份已变化或尚未配对，请重新配对")
+        }
+        val socket = Socket()
+        activePhoneOutboundSockets.add(socket)
+        val attemptTimeoutMillis = phonePacketTimeoutMillis(requestType, size ?: header.optLong("size", 0L))
+        var attemptDeadline: java.util.concurrent.ScheduledFuture<*>? = null
+        progress?.activeSocket = socket
+        try { socket.use {
+            attemptDeadline = socketDeadlineExecutor.schedule(
+                { try { socket.close() } catch (_: Exception) { } },
+                attemptTimeoutMillis, TimeUnit.MILLISECONDS
+            )
+            // Register first, then validate the route snapshot. A route callback
+            // either sees and closes this socket or this check rejects a stale one.
+            if (!routeSnapshot.isCurrent(activeWifiNetwork, discoveryNetworkGeneration))
+                throw java.io.IOException("Wi-Fi 网络已切换，正在通过新网络重试")
+            routeSnapshot.endpoint.bindSocket(socket)
+            ensurePhoneTransferActive(progress)
+            socket.connect(java.net.InetSocketAddress(currentPeer.address, currentPeer.port), 5000)
+            val tlsSocket = phoneTlsIdentity.pinnedClientContext(currentPeer.fingerprint).socketFactory
+                .createSocket(socket, currentPeer.address, currentPeer.port, true) as SSLSocket
+            tlsSocket.enabledProtocols = tlsSocket.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+            tlsSocket.soTimeout = attemptTimeoutMillis.toInt()
+            tlsSocket.startHandshake()
+            val output = DataOutputStream(tlsSocket.getOutputStream())
+            PhoneSocketFrame.writeFrame(output, header, 16 * 1024)
+            if (stream != null && size != null) { val buffer = ByteArray(64 * 1024); var remaining = size; while (remaining > 0) { ensurePhoneTransferActive(progress); val n = stream.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt()); if (n < 0) throw java.io.IOException("文件读取提前结束"); output.write(buffer, 0, n); remaining -= n }; output.flush() }
+            val input = DataInputStream(tlsSocket.getInputStream())
+            val ack = PhoneSocketFrame.readFrame(input, 8 * 1024)
+            if (!ack.optBoolean("ok")) {
+                val message = ack.optString("error", "对方未接收")
+                if (ack.optBoolean("retryable")) throw java.io.IOException(message)
+                throw PermanentTransferException(message)
+            }
+            if (header.optString("type").startsWith("file-") && ack.optInt("protocolVersion", -1) != 2)
+                throw PermanentTransferException("接收设备返回了不兼容的传输协议响应")
+            return ack
+        } } finally {
+            attemptDeadline?.cancel(false)
+            activePhoneOutboundSockets.remove(socket)
+            if (progress?.activeSocket === socket) progress.activeSocket = null
+        }
+    }
+
+    private fun phonePacketTimeoutMillis(requestType: String, size: Long): Long = when (requestType) {
+        // Pairing can legitimately wait for the other user to approve the request.
+        "pair" -> 65_000L
+        // The receiver hashes and commits the complete file before acknowledging it.
+        // Completing a large transfer re-hashes the durable file before it
+        // can be exposed in history. Scale the acknowledgement deadline so
+        // slower phone storage does not trigger repeated full-file hashing.
+        "file-complete" -> (TimeUnit.MINUTES.toMillis(10) +
+            (size.coerceAtLeast(0L) / (1024L * 1024L)) * TimeUnit.SECONDS.toMillis(2))
+            .coerceAtMost(TimeUnit.HOURS.toMillis(1))
+        // Java Socket has no write timeout. Close stalled writes so the existing
+        // status-query/resume/retry path can take over instead of hanging forever.
+        "file-chunk" -> (30_000L + (size.coerceAtLeast(0L) / (64L * 1024L)) * 4_000L)
+            .coerceIn(45_000L, TimeUnit.MINUTES.toMillis(8))
+        // The legacy one-shot protocol may carry a large file; budget for slow
+        // LAN links instead of imposing the same fixed timeout as a control packet.
+        "file" -> (60_000L + (size.coerceAtLeast(0L) / (64L * 1024L)) * 1_000L)
+            .coerceIn(TimeUnit.MINUTES.toMillis(2), TimeUnit.HOURS.toMillis(6))
+        else -> 30_000L
     }
 
     private fun connectAll() {
         devices.forEach { device ->
+            if (!device.url.startsWith("https://", ignoreCase = true) || device.fingerprint.length != 64) {
+                Log.w("NearlinkSecurity", "Skipping legacy unpinned desktop pairing; secure re-pair is required")
+                return@forEach
+            }
             val uri = URI(device.url)
             val builder = HttpUrl.Builder().scheme(uri.scheme).host(uri.host).port(if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80).addPathSegments("ws")
                 .addQueryParameter("code", device.code).addQueryParameter("session", device.session).addQueryParameter("name", currentDeviceName()).addQueryParameter("kind", "phone")
-            http.newWebSocket(Request.Builder().url(builder.build()).build(), object : WebSocketListener() {
+            lanHttpClient(pinnedFingerprint = device.fingerprint).newWebSocket(Request.Builder().url(builder.build()).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     sockets[device.url] = webSocket
-                    device.deviceId.takeIf { it.isNotBlank() }?.let { nearbyDesktops[it] = NearbyDesktop(it, device.name, device.url, System.currentTimeMillis()) }
+                    device.deviceId.takeIf { it.isNotBlank() }?.let {
+                        nearbyDesktops[it] = NearbyDesktop(it, device.name, device.url, System.currentTimeMillis(), discoveryNetworkGeneration, device.fingerprint)
+                    }
                     refreshIdentity(device)
                     main { updateStatus(); if (page == "连接" || (devices.getOrNull(selected)?.url == device.url)) render() }
                 }
@@ -1302,116 +2030,315 @@ class MainActivity : AppCompatActivity() {
         updateStatus()
     }
 
+    private fun beginNearbySearch(clearResults: Boolean, refreshUi: Boolean = true) {
+        if (clearResults) {
+            nearbyPhones.clear()
+            nearbyDesktops.entries.removeIf { entry -> devices.none { it.deviceId == entry.key && sockets.containsKey(it.url) } }
+        }
+        nearbyScanning = true
+        handler.removeCallbacks(stopNearbyScanRunnable)
+        handler.postDelayed(stopNearbyScanRunnable, nearbyScanDurationMs)
+        if (refreshUi && page == "连接") render()
+    }
+
+    /** Wait for the Wi-Fi route used by LAN transfers instead of silently falling back to cellular. */
+    private fun awaitWifiNetworkForTransfer(
+        checkActive: (() -> Unit)? = null,
+        timeoutMillis: Long = 30_000L
+    ): android.net.Network = awaitWifiRouteForTransfer(checkActive, timeoutMillis).endpoint
+
+    private fun awaitWifiRouteForTransfer(
+        checkActive: (() -> Unit)? = null,
+        timeoutMillis: Long = 30_000L
+    ): LanRouteSnapshot<android.net.Network> {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        wifiNetworkStateLock.lock()
+        try {
+            while (true) {
+                checkActive?.invoke()
+                if (destroyed) throw java.io.IOException("应用已关闭")
+                activeWifiNetwork?.let { return LanRouteSnapshot(it, discoveryNetworkGeneration) }
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0L) throw java.io.IOException("等待 Wi-Fi 网络恢复超时；传输断点已保留")
+                wifiNetworkChanged.awaitNanos(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(500)))
+            }
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw java.io.IOException("等待 Wi-Fi 网络恢复时已中断；传输断点已保留", interrupted)
+        } finally {
+            wifiNetworkStateLock.unlock()
+        }
+    }
+
     private fun startDiscovery() {
         try {
             val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
             multicastLock = wifi.createMulticastLock("nearlink-discovery").apply { setReferenceCounted(false); acquire() }
-            discoveryThread = Thread {
-                try {
-                    MulticastSocket(51462).use { socket ->
-                        socket.reuseAddress = true
-                        socket.soTimeout = 1500
-                        val group = InetAddress.getByName("239.255.42.99")
-                        socket.joinGroup(group)
-                        val target = java.net.InetSocketAddress(group, 51462)
-                        var lastBeacon = 0L
-                        while (!destroyed && !Thread.currentThread().isInterrupted) {
-                            if (System.currentTimeMillis() - lastBeacon >= 1800) {
-                                try {
-                                    val beacon = JSONObject().put("service", "nearlink-phone").put("deviceId", phoneId).put("name", currentDeviceName()).put("port", 51463).toString().toByteArray(Charsets.UTF_8)
-                                    socket.send(DatagramPacket(beacon, beacon.size, target)); lastBeacon = System.currentTimeMillis()
-                                } catch (_: Exception) { }
+            val connectivity = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            var wifiLinkProperties: android.net.LinkProperties? = null
+            val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+                private fun restartNetworkBoundConnections() {
+                    discoveryNetworkGeneration++
+                    activeDiscoverySockets.forEach { try { it.close() } catch (_: Exception) { } }
+                    // OkHttp clients share this pool across LAN calls. Drop keep-alive
+                    // sockets from the old Wi-Fi route so resumable HTTP transfers
+                    // reconnect using the newly selected Network on their next attempt.
+                    http.connectionPool.evictAll()
+                    activeDesktopTransferCalls.forEach { try { it.cancel() } catch (_: Exception) { } }
+                    // Force direct transfers and WebSockets to reconnect through the
+                    // current Wi-Fi route, preserving acknowledged transfer offsets.
+                    activePhoneTransfers.values.forEach { try { it.activeSocket?.close() } catch (_: Exception) { } }
+                    activePhoneOutboundSockets.forEach { try { it.close() } catch (_: Exception) { } }
+                    activePhoneServerClients.forEach { try { it.close() } catch (_: Exception) { } }
+                    sockets.values.forEach { try { it.close(1001, "Wi-Fi network changed") } catch (_: Exception) { } }
+                }
+
+                private fun updateWifiNetwork(network: android.net.Network?) {
+                    val changed = wifiNetworkStateLock.run {
+                        lock()
+                        try {
+                            if (activeWifiNetwork == network) false
+                            else {
+                                activeWifiNetwork = network
+                                wifiNetworkChanged.signalAll()
+                                true
                             }
-                            try {
-                                val bytes = ByteArray(2048)
-                                val packet = DatagramPacket(bytes, bytes.size)
-                                socket.receive(packet)
-                                val beacon = JSONObject(String(packet.data, 0, packet.length, Charsets.UTF_8))
-                                if (beacon.optString("service") == "nearlink-phone") {
-                                    val id = beacon.optString("deviceId")
-                                    val name = beacon.optString("name", "Nearby phone")
-                                    val port = beacon.optInt("port", 51463)
-                                    if (id.isBlank() || id == phoneId || port !in 1..65535) continue
-                                    val peer = NearbyPhone(id, name, packet.address.hostAddress.orEmpty(), port, System.currentTimeMillis())
-                                    handler.post {
-                                        val old = nearbyPhones[id]
-                                        nearbyPhones[id] = peer
-                                        if (old == null || old.name != name || old.address != peer.address) {
-                                            if (page == "连接" || (page == "传输" && selectedPhoneId == id)) render()
-                                        }
-                                    }
-                                    continue
+                        } finally { unlock() }
+                    }
+                    if (!changed) return
+                    wifiLinkProperties = null
+                    restartNetworkBoundConnections()
+                }
+                override fun onAvailable(network: android.net.Network) {
+                    updateWifiNetwork(network)
+                }
+                override fun onLost(network: android.net.Network) {
+                    if (activeWifiNetwork == network) updateWifiNetwork(null)
+                }
+                override fun onLinkPropertiesChanged(network: android.net.Network, linkProperties: android.net.LinkProperties) {
+                    // Ignore delayed callbacks from a Wi-Fi network that is no
+                    // longer selected; they must not switch the app back to it.
+                    if (activeWifiNetwork != network) return
+                    val previous = wifiLinkProperties
+                    wifiLinkProperties = linkProperties
+                    // A DHCP renewal can change addresses without replacing the
+                    // Network object. Reopen LAN sockets so they use fresh routes.
+                    if (previous != null && previous != linkProperties)
+                        restartNetworkBoundConnections()
+                }
+            }
+            val wifiRequest = android.net.NetworkRequest.Builder()
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            connectivity.registerNetworkCallback(wifiRequest, callback)
+            discoveryNetworkCallback = callback
+            discoveryThread = Thread {
+                while (!destroyed && !Thread.currentThread().isInterrupted) {
+                    val networkGeneration = discoveryNetworkGeneration
+                    val wifiNetwork = activeWifiNetwork
+                    try {
+                        MulticastSocket(51462).use { socket ->
+                            MulticastSocket(51622).use { fallbackSocket ->
+                            val group = InetAddress.getByName("239.255.42.99")
+                            val receivers = listOf(socket, fallbackSocket)
+                            activeDiscoverySockets = receivers
+                            wifiNetwork?.let { network -> receivers.forEach(network::bindSocket) }
+                            receivers.forEach { listener ->
+                                listener.reuseAddress = true
+                                listener.soTimeout = 350
+                                listener.joinGroup(group)
+                            }
+                            val targets = listOf(51462, 51622).map { java.net.InetSocketAddress(group, it) }
+                            var lastBeacon = 0L
+                            while (!destroyed && !Thread.currentThread().isInterrupted && networkGeneration == discoveryNetworkGeneration) {
+                                if (System.currentTimeMillis() - lastBeacon >= 1800) {
+                                    try {
+                                        val beacon = JSONObject().put("service", "nearlink-phone").put("deviceId", phoneId).put("name", currentDeviceName()).put("port", 51463).put("transferVersion", 2).put("fingerprint", phoneTlsIdentity.fingerprint).toString().toByteArray(Charsets.UTF_8)
+                                        targets.forEach { target -> socket.send(DatagramPacket(beacon, beacon.size, target)) }
+                                        lastBeacon = System.currentTimeMillis()
+                                    } catch (_: Exception) { }
                                 }
-                                if (beacon.optString("service") != "nearlink") continue
-                                val id = beacon.optString("deviceId")
-                                val url = beacon.optString("baseUrl")
-                                val uri = try { URI(url) } catch (_: Exception) { null }
-                                if (id.isBlank() || id == phoneId || uri == null || uri.scheme != "http" || uri.host.isNullOrBlank() || uri.port !in 1..65535) continue
+                                // The visible scan ends after a short interval, but
+                                // passive beacon reception continues so paired peers
+                                // can publish their new address after Wi-Fi roaming.
+                                receivers.forEach { listener ->
+                                    try {
+                                        val bytes = ByteArray(2048)
+                                        val packet = DatagramPacket(bytes, bytes.size)
+                                        listener.receive(packet)
+                                        handleDiscoveryPacket(packet)
+                                    } catch (_: java.net.SocketTimeoutException) { }
+                                }
                                 handler.post {
-                                    val nearby = NearbyDesktop(id, beacon.optString("name", "Nearlink 电脑"), url.trimEnd('/'), System.currentTimeMillis())
-                                    val oldNearby = nearbyDesktops.put(id, nearby)
-                                    val desktopChanged = oldNearby == null || oldNearby.name != nearby.name || oldNearby.url != nearby.url
-                                    val index = devices.indexOfFirst { it.deviceId == id }
-                                    if (index >= 0 && (devices[index].url != nearby.url || devices[index].name != nearby.name)) {
-                                        val old = devices[index]
-                                        if (old.url != nearby.url) sockets.remove(old.url)?.close(1000, "address changed")
-                                        val updated = old.copy(url = nearby.url, name = nearby.name)
-                                        devices[index] = updated
-                                        saveDevices()
-                                        if (old.url != nearby.url) connectOne(updated)
+                                    val cutoff = System.currentTimeMillis() - 7000
+                                    val removedPhones = nearbyPhones.entries.removeIf { it.value.lastSeen < cutoff }
+                                    val removedDesktops = nearbyDesktops.entries.removeIf { (id, peer) ->
+                                        NearbyRouteFreshness.shouldPrune(peer.lastSeen, cutoff,
+                                            devices.any { it.deviceId == id })
                                     }
-                                    if (desktopChanged && page == "连接") render()
-                                    updateStatus()
+                                    val removed = removedPhones || removedDesktops
+                                    if (removed && (page == "连接" || selectedPhoneId?.let { !nearbyPhones.containsKey(it) } == true)) render()
+                                    if (removed) updateStatus()
                                 }
-                            } catch (_: java.net.SocketTimeoutException) { }
-                            handler.post {
-                                val cutoff = System.currentTimeMillis() - 7000
-                                val removedPhones = nearbyPhones.entries.removeIf { it.value.lastSeen < cutoff }
-                                val removedDesktops = nearbyDesktops.entries.removeIf { (id, peer) ->
-                                    peer.lastSeen < cutoff && devices.none { it.deviceId == id && sockets.containsKey(it.url) }
-                                }
-                                val removed = removedPhones || removedDesktops
-                                if (removed && (page == "连接" || selectedPhoneId?.let { !nearbyPhones.containsKey(it) } == true)) render()
-                                if (removed) updateStatus()
+                            }
+                            receivers.forEach { try { it.leaveGroup(group) } catch (_: Exception) { } }
                             }
                         }
-                        socket.leaveGroup(group)
+                    } catch (error: Exception) {
+                        if (!destroyed && networkGeneration == discoveryNetworkGeneration)
+                            Log.w("NearlinkDiscovery", "LAN discovery socket will be reopened", error)
+                    } finally {
+                        activeDiscoverySockets = emptyList()
                     }
-                } catch (error: Exception) { Log.e("NearlinkDiscovery", "LAN discovery stopped", error) }
+                    if (!destroyed && !Thread.currentThread().isInterrupted) {
+                        try { Thread.sleep(750) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                    }
+                }
             }.apply { name = "Nearlink LAN discovery"; isDaemon = true; start() }
         } catch (_: Exception) { }
     }
 
-    private fun startPhoneServer() {
-        phoneServerThread = Thread({
-            try {
-                val server = ServerSocket(51463, 16, InetAddress.getByName("0.0.0.0"))
-                phoneServer = server
-                while (!destroyed && !Thread.currentThread().isInterrupted) {
-                    val client = server.accept()
-                    phoneTransferExecutor.execute { handlePhoneClient(client) }
+    private fun handleDiscoveryPacket(packet: DatagramPacket) {
+        val beacon = try { JSONObject(String(packet.data, 0, packet.length, Charsets.UTF_8)) } catch (_: Exception) { return }
+        if (beacon.optString("service") == "nearlink-phone") {
+            val id = beacon.optString("deviceId")
+            val name = beacon.optString("name", "Nearby phone")
+            val port = beacon.optInt("port", 51463)
+            if (id.isBlank() || id == phoneId || port !in 1..65535) return
+            val fingerprint = beacon.optString("fingerprint")
+            if (fingerprint.length != 64 || !fingerprint.all { it.digitToIntOrNull(16) != null }) return
+            val peer = NearbyPhone(id, name, packet.address.hostAddress.orEmpty(), port, System.currentTimeMillis(),
+                discoveryNetworkGeneration, beacon.optInt("transferVersion", 1), fingerprint.uppercase())
+            handler.post {
+                val old = nearbyPhones[id]
+                nearbyPhones[id] = peer
+                if (old == null || old.name != name || old.address != peer.address) {
+                    if (page == "连接" || (page == "传输" && selectedPhoneId == id)) render()
                 }
-            } catch (_: Exception) { }
+            }
+            return
+        }
+        if (beacon.optString("service") != "nearlink") return
+        val id = beacon.optString("deviceId")
+        val url = beacon.optString("baseUrl")
+        val uri = try { URI(url) } catch (_: Exception) { null }
+        val fingerprint = beacon.optString("fingerprint")
+        if (id.isBlank() || id == phoneId || uri == null || uri.scheme != "https" || uri.host.isNullOrBlank() || uri.port !in 1..65535 ||
+            fingerprint.length != 64 || !fingerprint.all { it.digitToIntOrNull(16) != null }) return
+        handler.post {
+            val nearby = NearbyDesktop(id, beacon.optString("name", "Nearlink 电脑"), url.trimEnd('/'),
+                System.currentTimeMillis(), discoveryNetworkGeneration, fingerprint.uppercase())
+            val oldNearby = nearbyDesktops.put(id, nearby)
+            val desktopChanged = oldNearby == null || oldNearby.name != nearby.name || oldNearby.url != nearby.url
+            val index = devices.indexOfFirst { it.deviceId == id }
+            if (index >= 0 && devices[index].fingerprint.isNotBlank() && devices[index].fingerprint != nearby.fingerprint) {
+                sockets.remove(devices[index].url)?.close(1000, "certificate changed")
+                main { toast("${nearby.name} 的安全身份已变化，请移除后重新配对") }
+            } else if (index >= 0 && devices[index].fingerprint.isNotBlank() && (devices[index].url != nearby.url || devices[index].name != nearby.name)) {
+                val old = devices[index]
+                if (old.url != nearby.url) sockets.remove(old.url)?.close(1000, "address changed")
+                val updated = old.copy(url = nearby.url, name = nearby.name)
+                devices[index] = updated
+                saveDevices()
+                if (old.url != nearby.url) connectOne(updated)
+            }
+            if (desktopChanged && page == "连接") render()
+            updateStatus()
+        }
+    }
+
+    private fun startPhoneServer() {
+        if (phoneServerThread?.isAlive == true) return
+        phoneServerThread = Thread({
+            var retryDelayMillis = 500L
+            while (!destroyed && !Thread.currentThread().isInterrupted) {
+                var server: ServerSocket? = null
+                try {
+                    val tlsSocketFactory = phoneTlsIdentity.serverContext().socketFactory
+                    server = ServerSocket(51463, 16, InetAddress.getByName("0.0.0.0"))
+                    phoneServer = server
+                    Log.i("NearlinkPhoneServer", "Phone-to-phone transfer server listening on port 51463")
+                    while (!destroyed && !Thread.currentThread().isInterrupted) {
+                        val rawClient = server.accept()
+                        val client = try {
+                            (tlsSocketFactory.createSocket(rawClient, rawClient.inetAddress.hostAddress, rawClient.port, true) as SSLSocket).apply {
+                                useClientMode = false
+                                enabledProtocols = supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+                            }
+                        } catch (error: Exception) {
+                            try { rawClient.close() } catch (_: Exception) { }
+                            throw error
+                        }
+                        retryDelayMillis = 500L
+                        activePhoneServerClients.add(client)
+                        try {
+                            phoneServerExecutor.execute {
+                                try { handlePhoneClient(client) }
+                                catch (error: Exception) {
+                                    Log.w("NearlinkPhoneServer", "Rejected phone transfer connection", error)
+                                }
+                                finally { activePhoneServerClients.remove(client) }
+                            }
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            activePhoneServerClients.remove(client)
+                            try { client.close() } catch (_: Exception) { }
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (destroyed || Thread.currentThread().isInterrupted) break
+                    Log.w("NearlinkPhoneServer", "Phone-to-phone server stopped; retrying", error)
+                } finally {
+                    if (phoneServer === server) phoneServer = null
+                    try { server?.close() } catch (_: Exception) { }
+                }
+                if (!destroyed && !Thread.currentThread().isInterrupted) {
+                    try { Thread.sleep(retryDelayMillis) }
+                    catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
+                    retryDelayMillis = (retryDelayMillis * 2).coerceAtMost(30_000L)
+                }
+            }
         }, "Nearlink phone direct server").apply { isDaemon = true; start() }
     }
 
     private fun handlePhoneClient(socket: Socket) {
         socket.use { client ->
-            client.soTimeout = 30000
+            client.soTimeout = 120000
+            (client as? SSLSocket)?.startHandshake()
             val input = DataInputStream(client.getInputStream()); val output = DataOutputStream(client.getOutputStream())
             try {
-                val headerLength = input.readInt()
-                if (headerLength !in 1..16384) throw java.io.IOException("无效请求")
-                val raw = ByteArray(headerLength); input.readFully(raw); val header = JSONObject(String(raw, Charsets.UTF_8))
+            val header = PhoneSocketFrame.readFrame(input)
                 val fromId = header.optString("fromId"); val toId = header.optString("toId")
                 val known = nearbyPhones[fromId]
                 if (toId != phoneId || known == null || known.address != client.inetAddress.hostAddress) throw java.io.IOException("设备身份不匹配")
-                if (!approvePhonePeer(known)) throw java.io.IOException("未获准连接")
                 val kind = header.optString("type")
+                val storedFingerprint = trustedPhoneFingerprint(fromId)
+                if (storedFingerprint != null && !storedFingerprint.equals(known.fingerprint, ignoreCase = true))
+                    throw java.io.IOException("设备安全身份已变化，请重新配对")
+                if (kind != "pair" && (storedFingerprint.isNullOrBlank() || !isPhoneTrusted(fromId)))
+                    throw java.io.IOException("设备尚未配对")
+                val storedPairKey = trustedPhonePairKey(fromId)
                 if (kind == "pair") {
-                    val ack = JSONObject().put("ok", true).toString().toByteArray(Charsets.UTF_8)
-                    output.writeInt(ack.size); output.write(ack); output.flush()
+                    val offeredKey = header.optString("pairKey")
+                    if (!offeredKey.matches(Regex("[A-Za-z0-9_-]{40,48}"))) throw java.io.IOException("配对密钥无效")
+                    if (storedPairKey != null && storedPairKey != offeredKey) throw java.io.IOException("设备已配对，请先移除后再重新配对")
+                } else if (storedPairKey.isNullOrBlank() || header.optString("pairAuth") != storedPairKey) {
+                    throw java.io.IOException("设备配对凭据无效")
+                }
+                if (!approvePhonePeer(known)) throw java.io.IOException("未获准连接")
+                if (kind == "pair") {
+                    saveTrustedPhoneFingerprint(fromId, known.fingerprint)
+                    saveTrustedPhonePairKey(fromId, header.getString("pairKey"))
+                }
+                val timeoutSize = if (kind == "file-chunk") header.optLong("chunkSize", 0L) else header.optLong("size", 0L)
+                client.soTimeout = phonePacketTimeoutMillis(kind, timeoutSize).toInt()
+                if (kind == "pair") {
+                    PhoneSocketFrame.writeFrame(output, JSONObject().put("ok", true)); output.flush()
                     main { if (page == "连接" || (page == "传输" && selectedPhoneId == fromId)) render() }
+                    return@use
+                }
+                if (kind.startsWith("file-") && kind != "file") {
+                    val ack = phoneSocketTransferProtocol.handle(header, input, fromId, known.name)
+                    PhoneSocketFrame.writeFrame(output, ack); output.flush()
                     return@use
                 }
                 val record: JSONObject
@@ -1421,30 +2348,63 @@ class MainActivity : AppCompatActivity() {
                     record = JSONObject().put("id", header.optString("id", UUID.randomUUID().toString())).put("kind", "message").put("from", known.name).put("fromId", fromId).put("text", text).put("time", header.optLong("time", System.currentTimeMillis())).put("outgoing", false)
                 } else if (kind == "file") {
                     val size = header.optLong("size", -1)
-                    if (size !in 1..(1024L * 1024 * 1024)) throw java.io.IOException("文件大小无效")
+                    if (size !in 0..(1024L * 1024 * 1024)) throw java.io.IOException("文件大小无效")
+                    val expectedHash = header.optString("sha256").trim()
+                    if (expectedHash.isNotEmpty() && !expectedHash.matches(Regex("[a-fA-F0-9]{64}")))
+                        throw java.io.IOException("文件校验值无效")
+                    val digest = if (expectedHash.isNotEmpty()) java.security.MessageDigest.getInstance("SHA-256") else null
                     val displayName = File(header.optString("name", "文件")).name.take(180).ifBlank { "文件" }
                     val directory = File(filesDir, "phone-transfers").apply { mkdirs() }
                     val target = File(directory, "${System.currentTimeMillis()}-${UUID.randomUUID()}-$displayName")
-                    FileOutputStream(target).use { out ->
-                        val buffer = ByteArray(64 * 1024); var remaining = size
-                        while (remaining > 0) { val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt()); if (n < 0) throw java.io.IOException("文件传输中断"); out.write(buffer, 0, n); remaining -= n }
+                    try {
+                        FileOutputStream(target).use { out ->
+                            val buffer = ByteArray(64 * 1024); var remaining = size
+                            while (remaining > 0) {
+                                val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                                if (n < 0) throw java.io.IOException("文件传输中断")
+                                out.write(buffer, 0, n)
+                                digest?.update(buffer, 0, n)
+                                remaining -= n
+                            }
+                            out.fd.sync()
+                        }
+                        if (digest != null) {
+                            val actualHash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                            if (!actualHash.equals(expectedHash, ignoreCase = true))
+                                throw java.io.IOException("文件完整性校验失败，未保存文件")
+                        }
+                    } catch (error: Exception) {
+                        target.delete()
+                        throw error
                     }
                     record = JSONObject().put("id", header.optString("id", UUID.randomUUID().toString())).put("kind", "file").put("from", known.name).put("fromId", fromId).put("name", displayName).put("contentType", header.optString("contentType", "application/octet-stream")).put("size", size).put("path", target.absolutePath).put("time", header.optLong("time", System.currentTimeMillis())).put("outgoing", false)
                 } else throw java.io.IOException("不支持的传输类型")
-                appendPhoneHistory(fromId, record)
-                if (kind == "message") notifyReceivedMessage(known.name, record.optString("text"), record.optString("id"), phonePeerId = fromId)
-                val ack = JSONObject().put("ok", true).toString().toByteArray(Charsets.UTF_8); output.writeInt(ack.size); output.write(ack); output.flush()
+                val isNewRecord = appendPhoneHistory(fromId, record, durable = true)
+                if (kind == "message" && isNewRecord) notifyReceivedMessage(known.name, record.optString("text"), record.optString("id"), phonePeerId = fromId)
+                PhoneSocketFrame.writeFrame(output, JSONObject().put("ok", true)); output.flush()
                 main { if (page == "连接" || (page == "传输" && selectedPhoneId == fromId)) render() }
             } catch (e: Exception) {
-                try { val error = JSONObject().put("ok", false).put("error", e.message ?: "接收失败").toString().toByteArray(Charsets.UTF_8); output.writeInt(error.size); output.write(error); output.flush() } catch (_: Exception) { }
+                try { PhoneSocketFrame.writeFrame(output, JSONObject().put("ok", false).put("error", e.message ?: "接收失败")); output.flush() } catch (_: Exception) { }
             }
         }
     }
 
-    private fun appendPhoneHistory(peerId: String, item: JSONObject) {
+    private fun removeInvalidPhoneFileHistory(transfer: PhoneTransferStore.Transfer) {
+        val history = phoneHistories[transfer.senderId] ?: return
+        val removed = synchronized(history) {
+            history.removeAll { item -> item.optString("kind") == "file" && item.optString("id") == transfer.id }
+        }
+        if (removed) savePhoneHistories(durable = true)
+    }
+
+    private fun appendPhoneHistory(peerId: String, item: JSONObject, durable: Boolean = false): Boolean {
         val list = phoneHistories.getOrPut(peerId) { mutableListOf() }
-        synchronized(list) { if (list.none { it.optString("id") == item.optString("id") }) { list.add(item); while (list.size > 400) list.removeAt(0) } }
-        savePhoneHistories()
+        val added = synchronized(list) {
+            if (list.any { it.optString("id") == item.optString("id") }) false
+            else { list.add(item); while (list.size > 400) list.removeAt(0); true }
+        }
+        savePhoneHistories(durable)
+        return added
     }
 
     private fun loadPhoneHistories() {
@@ -1454,10 +2414,19 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) { }
     }
 
-    private fun savePhoneHistories() {
+    private fun savePhoneHistories(durable: Boolean = false) = synchronized(phoneHistoryPersistenceLock) {
+        // Serialize snapshot creation and persistence together. Otherwise an older
+        // snapshot built by a concurrent receive worker could overwrite newer history.
         val saved = JSONArray()
-        phoneHistories.forEach { (peerId, items) -> val arr = JSONArray(); synchronized(items) { items.forEach { arr.put(it) } }; saved.put(JSONObject().put("peerId", peerId).put("items", arr)) }
-        getSharedPreferences("nearlink", MODE_PRIVATE).edit().putString("phoneHistories", saved.toString()).apply()
+        phoneHistories.forEach { (peerId, items) ->
+            val arr = JSONArray()
+            synchronized(items) { items.forEach { arr.put(it) } }
+            saved.put(JSONObject().put("peerId", peerId).put("items", arr))
+        }
+        val editor = getSharedPreferences("nearlink", MODE_PRIVATE).edit().putString("phoneHistories", saved.toString())
+        if (durable) {
+            if (!editor.commit()) throw java.io.IOException("无法持久化传输历史")
+        } else editor.apply()
     }
 
     private fun reconnect(device: Desktop) {
@@ -1466,17 +2435,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectOne(device: Desktop) {
         try {
+            if (!device.url.startsWith("https://", ignoreCase = true) || device.fingerprint.length != 64) {
+                main { toast("${device.name} 需要重新扫码配对后才能安全连接") }
+                return
+            }
+            // This is a LAN-only WebSocket. Do not let an absent Wi-Fi route
+            // silently send the request through the phone's default cellular network.
+            val wifiNetwork = activeWifiNetwork ?: run { reconnect(device); return }
             val uri = URI(device.url)
             val builder = HttpUrl.Builder().scheme(uri.scheme).host(uri.host).port(if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80).addPathSegments("ws")
                 .addQueryParameter("code", device.code).addQueryParameter("session", device.session).addQueryParameter("name", currentDeviceName()).addQueryParameter("kind", "phone")
-            http.newWebSocket(Request.Builder().url(builder.build()).build(), socketListener(device))
+        lanHttpClient(network = wifiNetwork, pinnedFingerprint = device.fingerprint).newWebSocket(Request.Builder().url(builder.build()).build(), socketListener(device))
         } catch (_: Exception) { reconnect(device) }
     }
 
     private fun socketListener(device: Desktop) = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             sockets[device.url] = webSocket
-            device.deviceId.takeIf { it.isNotBlank() }?.let { nearbyDesktops[it] = NearbyDesktop(it, device.name, device.url, System.currentTimeMillis()) }
+                    device.deviceId.takeIf { it.isNotBlank() }?.let {
+                        nearbyDesktops[it] = NearbyDesktop(it, device.name, device.url, System.currentTimeMillis(), discoveryNetworkGeneration)
+                    }
             refreshIdentity(device)
             main { updateStatus(); render() }
         }
@@ -1487,7 +2465,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshIdentity(device: Desktop) {
         val url = endpoint(device, "/api/target")?.newBuilder()?.addQueryParameter("code", device.code)?.build() ?: return
-        http.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
+        lanHttpClient(pinnedFingerprint = device.fingerprint).newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) { }
             override fun onResponse(call: Call, response: Response) { response.use {
                 if (!it.isSuccessful) return
@@ -1500,7 +2478,7 @@ class MainActivity : AppCompatActivity() {
                         if (index >= 0) {
                             val updatedName = target.optString("name", devices[index].name)
                             devices[index] = devices[index].copy(deviceId = id, name = updatedName)
-                            nearbyDesktops[id] = NearbyDesktop(id, updatedName, device.url, System.currentTimeMillis())
+                            nearbyDesktops[id] = NearbyDesktop(id, updatedName, device.url, System.currentTimeMillis(), discoveryNetworkGeneration, device.fingerprint)
                             saveDevices()
                             if (page == "连接") render()
                         }
@@ -1556,7 +2534,7 @@ class MainActivity : AppCompatActivity() {
         val base = endpoint(device, "/api/message") ?: return
         val url = base.newBuilder().addQueryParameter("code", device.code).addQueryParameter("from", currentDeviceName()).addQueryParameter("fromId", phoneId).addQueryParameter("session", device.session).build()
         val body = JSONObject().put("text", clean).toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        http.newCall(Request.Builder().url(url).post(body).build()).enqueue(object : Callback {
+        lanHttpClient(pinnedFingerprint = device.fingerprint).newCall(Request.Builder().url(url).post(body).build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) { main { toast("发送失败：${e.message}") } }
             override fun onResponse(call: Call, response: Response) { response.use { if (it.isSuccessful) { main { edit?.let { field -> if (field.text?.toString()?.trim() == clean) field.setText("") } } } else main { toast(if (it.code == 403) "消息发送失败（电脑未授权）" else "发送失败 (${it.code})") } } }
         })
@@ -1572,42 +2550,160 @@ class MainActivity : AppCompatActivity() {
         val device = devices.getOrNull(selected) ?: return
         val name = queryName(uri) ?: "文件"
         val length = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-        if (length <= 0L) { toast("无法读取文件大小，暂时不能发送"); return }
+        if (length < 0L) { toast("无法读取文件大小，暂时不能发送"); return }
         if (length > 1024L * 1024 * 1024) { toast("单个文件不能超过 1 GB"); return }
-        val transferId = UUID.randomUUID().toString().replace("-", "")
-        val approvalBase = endpoint(device, "/api/transfer/request") ?: return
-        val approvalUrl = approvalBase.newBuilder().addQueryParameter("code", device.code).addQueryParameter("session", device.session).build()
-        val approvalBody = JSONObject().put("sessionId", device.session).put("from", currentDeviceName()).put("name", name).put("size", length).put("transferId", transferId)
-            .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        http.newCall(Request.Builder().url(approvalUrl).post(approvalBody).build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: java.io.IOException) { main { toast("接收请求失败：${e.message}") } }
-            override fun onResponse(call: Call, response: Response) {
-                val grant = response.use {
-                    if (!it.isSuccessful) { main { toast(if (it.code == 403) "电脑暂未接收 $name" else "接收请求失败 (${it.code})") }; return }
-                    try {
-                        JSONObject(it.body?.string().orEmpty()).let { body ->
-                            val ticket = body.optString("ticket")
-                            val grantedId = body.optString("transferId")
-                            if (ticket.isNotBlank() && grantedId == transferId) ticket else null
-                        }
-                    }
-                    catch (_: Exception) { null }
-                } ?: run { main { toast("电脑返回了无效的接收许可") }; return }
-                phoneTransferExecutor.execute {
-                    try { uploadResumableFile(device, uri, name, length, transferId, grant) }
-                    catch (error: Exception) { toast("发送失败：${error.message ?: "网络中断"}") }
-                }
+        executePhoneTask(onRejected = { toast("后台任务繁忙，请稍后再发送") }) {
+            try {
+                val sha256 = hashUri(uri, length)
+                val journalKey = desktopTransferJournalKey(device, name, length, sha256)
+                val outgoing = getOrCreateDesktopTransfer(journalKey)
+                val transferId = outgoing.id
+                val grant = requestDesktopTransferGrant(device, name, length, transferId)
+                uploadResumableFile(device, uri, name, length, transferId, grant, sha256, journalKey, outgoing.reusedJournal)
             }
-        })
+            catch (error: Exception) {
+                Log.w("NearlinkTransfer", "Desktop upload failed for $name", error)
+                toast("发送失败：${error.message ?: "网络中断"}")
+            }
+        }
     }
 
-    private fun uploadResumableFile(device: Desktop, uri: Uri, name: String, size: Long, transferId: String, ticket: String) {
+    private fun hashUri(uri: Uri, expectedSize: Long): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var actualSize = 0L
         contentResolver.openInputStream(uri)?.use { input ->
             val hashBuffer = ByteArray(128 * 1024)
-            while (true) { val read = input.read(hashBuffer); if (read < 0) break; digest.update(hashBuffer, 0, read) }
+            while (true) {
+                val read = input.read(hashBuffer)
+                if (read < 0) break
+                actualSize += read
+                if (actualSize > expectedSize) throw java.io.IOException("文件发送期间大小发生变化")
+                digest.update(hashBuffer, 0, read)
+            }
         } ?: throw java.io.IOException("无法读取文件")
-        val sha256 = digest.digest().joinToString("") { "%02X".format(it) }
+        if (actualSize != expectedSize) throw java.io.IOException("文件发送期间大小发生变化")
+        return digest.digest().joinToString("") { "%02X".format(it) }
+    }
+
+    private fun desktopTransferJournalKey(device: Desktop, name: String, size: Long, sha256: String): String {
+        val peerId = device.deviceId.ifBlank { "${device.code}|${device.session}" }
+        val identity = "$peerId\n$name\n$size\n$sha256"
+        return java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    private fun getOrCreateDesktopTransfer(key: String): DesktopOutgoingTransfer = synchronized(desktopTransferJournalLock) {
+        val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+        val journalKey = "desktopTransferJournal"
+        val snapshot = readTransferJournal(prefs, journalKey)
+        val journal = snapshot.journal
+        pruneTransferJournal(journal)
+        val raw = journal.opt(key)
+        val record = raw as? JSONObject
+        val legacyId = raw as? String
+        val existingId = record?.optString("id") ?: legacyId.orEmpty()
+        if (TransferJournalStore.isValidTransferId(existingId)) {
+            journal.put(key, JSONObject().put("id", existingId).put("time", System.currentTimeMillis()))
+            if (!commitTransferJournal(prefs, journalKey, snapshot, journal))
+                throw java.io.IOException("无法更新传输断点记录")
+            return@synchronized DesktopOutgoingTransfer(existingId, reusedJournal = true)
+        }
+        val transferId = UUID.randomUUID().toString().replace("-", "")
+        journal.put(key, JSONObject().put("id", transferId).put("time", System.currentTimeMillis()))
+        pruneTransferJournal(journal)
+        if (!commitTransferJournal(prefs, journalKey, snapshot, journal))
+            throw java.io.IOException("无法保存传输断点记录")
+        DesktopOutgoingTransfer(transferId, reusedJournal = false)
+    }
+
+    private fun removeDesktopTransfer(key: String, transferId: String): Boolean = synchronized(desktopTransferJournalLock) {
+        val prefs = getSharedPreferences("nearlink", MODE_PRIVATE)
+        val journalKey = "desktopTransferJournal"
+        val snapshot = readTransferJournal(prefs, journalKey)
+        val journal = snapshot.journal
+        TransferJournalStore.removeIfMatches(journal, key, transferId) { updated ->
+            commitTransferJournal(prefs, journalKey, snapshot, JSONObject(updated))
+        }
+    }
+
+    private fun requestDesktopTransferGrant(device: Desktop, name: String, size: Long, transferId: String): String {
+        var lastError: Exception? = null
+        val retryBudget = RouteRetryBudget(8, discoveryNetworkGeneration)
+        while (true) {
+            val generationAtAttemptStart = discoveryNetworkGeneration
+            val attempt = retryBudget.beginAttempt(generationAtAttemptStart) ?: break
+            var retryAfter: String? = null
+            try {
+                val wifiNetwork = awaitWifiNetworkForTransfer()
+                val approvalBase = endpoint(device, "/api/transfer/request") ?: throw java.io.IOException("电脑地址无效")
+                val approvalUrl = approvalBase.newBuilder().addQueryParameter("code", device.code)
+                    .addQueryParameter("session", device.session).build()
+                val approvalBody = JSONObject().put("sessionId", device.session).put("from", currentDeviceName())
+                    .put("name", name).put("size", size).put("transferId", transferId)
+                    .toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                val grant = executeDesktopTransferRequest(
+                    Request.Builder().url(approvalUrl).post(approvalBody).build(), wifiNetwork, device.fingerprint
+                ).use { response ->
+                    if (response.code == 408 || response.code == 429 || response.code >= 500) {
+                        lastError = java.io.IOException("接收请求暂时失败 (${response.code})")
+                        retryAfter = response.header("Retry-After")
+                        null
+                    } else if (!response.isSuccessful) {
+                        val reason = if (response.code == 403) "电脑暂未接收 $name" else "接收请求失败 (${response.code})"
+                        throw DesktopTransferRejectedException(reason)
+                    } else {
+                        JSONObject(response.body?.string().orEmpty()).let { body ->
+                            val ticket = body.optString("ticket")
+                            if (ticket.isNotBlank() && body.optString("transferId") == transferId) ticket
+                            else throw DesktopTransferRejectedException("电脑返回了无效的接收许可")
+                        }
+                    }
+                }
+                if (grant != null) return grant
+            } catch (rejected: DesktopTransferRejectedException) {
+                throw rejected
+            } catch (error: Exception) { lastError = error }
+            val generationAfterAttempt = discoveryNetworkGeneration
+            retryBudget.observeAfterAttempt(generationAtAttemptStart, generationAfterAttempt)
+            if (attempt < 8 || generationAfterAttempt != generationAtAttemptStart)
+                sleepForTransferRetry(desktopTransferRetryDelayMillis(attempt, retryAfter), generationAtAttemptStart)
+        }
+        throw java.io.IOException("无法取得接收设备许可", lastError)
+    }
+
+    private fun uploadResumableFile(
+        device: Desktop,
+        uri: Uri,
+        name: String,
+        size: Long,
+        transferId: String,
+        initialTicket: String,
+        sha256: String,
+        journalKey: String,
+        rotateIfAlreadyCompleted: Boolean
+    ) {
+        val lock = desktopUploadLocks[(journalKey.hashCode() and Int.MAX_VALUE) % desktopUploadLocks.size]
+        synchronized(lock) {
+            uploadResumableFileLocked(device, uri, name, size, transferId, initialTicket, sha256, journalKey, rotateIfAlreadyCompleted)
+        }
+    }
+
+    private fun uploadResumableFileLocked(
+        device: Desktop,
+        uri: Uri,
+        name: String,
+        size: Long,
+        transferId: String,
+        initialTicket: String,
+        sha256: String,
+        journalKey: String,
+        rotateIfAlreadyCompleted: Boolean
+    ) {
+        var ticket = initialTicket
+        fun executeTransfer(request: Request): Response =
+            executeDesktopTransferRequest(request, awaitWifiNetworkForTransfer(), device.fingerprint)
+
+        fun renewTicket() { ticket = requestDesktopTransferGrant(device, name, size, transferId) }
 
         fun uploadUrl(action: String, offset: Long? = null): okhttp3.HttpUrl {
             val path = "/api/upload/$transferId/$action"
@@ -1621,40 +2717,86 @@ class MainActivity : AppCompatActivity() {
 
         fun status(): Pair<Long, Boolean> {
             var lastError: Exception? = null
-            for (attempt in 1..4) {
+            val retryBudget = RouteRetryBudget(8, discoveryNetworkGeneration)
+            while (true) {
+                val generationAtAttemptStart = discoveryNetworkGeneration
+                val attempt = retryBudget.beginAttempt(generationAtAttemptStart) ?: break
+                var retryAfter: String? = null
                 try {
-                    http.newCall(Request.Builder().url(uploadUrl("status")).get().build()).execute().use { response ->
+                    executeTransfer(Request.Builder().url(uploadUrl("status")).header("X-Nearlink-Transfer-Protocol", "2").get().build()).use { response ->
                         if (response.code == 408 || response.code == 429 || response.code >= 500) {
-                            if (attempt == 4) throw java.io.IOException("断点查询失败 (${response.code})")
-                            Thread.sleep(250L shl (attempt - 1)); return@use
+                            lastError = java.io.IOException("断点查询暂时失败 (${response.code})")
+                            retryAfter = response.header("Retry-After")
+                            return@use
                         }
-                        if (!response.isSuccessful) throw java.io.IOException("断点查询失败 (${response.code})")
+                        if (response.code == 403) {
+                            if (attempt < 8) {
+                                renewTicket()
+                                lastError = java.io.IOException("连接地址变化，正在续接传输")
+                            } else {
+                                lastError = java.io.IOException("断点查询许可过期")
+                            }
+                            return@use
+                        }
+                        if (!response.isSuccessful) throw DesktopTransferRejectedException("断点查询失败 (${response.code})")
+                        verifyTransferProtocol(response)
                         val body = JSONObject(response.body?.string().orEmpty())
-                        return body.optLong("offset", -1L) to body.optBoolean("completed", false)
+                        val offset = body.optLong("offset", -1L)
+                        val completed = body.optBoolean("completed", false)
+                        if (!TransferOffsetRules.isValidStatus(offset, completed, size))
+                            throw DesktopTransferRejectedException("电脑返回了无效的断点状态")
+                        return offset to completed
                     }
+                } catch (rejected: DesktopTransferRejectedException) {
+                    throw rejected
                 } catch (error: Exception) {
                     lastError = error
-                    if (attempt == 4) break
-                    Thread.sleep(250L shl (attempt - 1))
                 }
+                val generationAfterAttempt = discoveryNetworkGeneration
+                retryBudget.observeAfterAttempt(generationAtAttemptStart, generationAfterAttempt)
+                if (attempt < 8 || generationAfterAttempt != generationAtAttemptStart)
+                    sleepForTransferRetry(desktopTransferRetryDelayMillis(attempt, retryAfter), generationAtAttemptStart)
             }
             throw java.io.IOException("无法读取断点状态", lastError)
         }
 
         var (offset, completed) = status()
-        if (completed) return
-        if (offset !in 0..size) throw java.io.IOException("电脑返回的断点位置无效")
-        val input = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法读取文件")
-        input.use { stream ->
-            var skipped = 0L
-            while (skipped < offset) {
-                val n = stream.skip(offset - skipped)
-                if (n > 0) skipped += n else { if (stream.read() < 0) throw java.io.IOException("文件读取位置无效"); skipped++ }
+        if (completed) {
+            if (rotateIfAlreadyCompleted) {
+                if (!removeDesktopTransfer(journalKey, transferId))
+                    throw java.io.IOException("上次文件已送达，但无法更新续传记录；请稍后重试")
+                val next = getOrCreateDesktopTransfer(journalKey)
+                val nextTicket = requestDesktopTransferGrant(device, name, size, next.id)
+                uploadResumableFileLocked(device, uri, name, size, next.id, nextTicket, sha256, journalKey,
+                    rotateIfAlreadyCompleted = false)
+                return
             }
+            if (!removeDesktopTransfer(journalKey, transferId))
+                throw java.io.IOException("文件已送达，但无法清除本地续传记录；请稍后重试")
+            return
+        }
+            if (offset !in 0..size) throw DesktopTransferRejectedException("电脑返回的断点位置无效")
+        var stream = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法读取文件")
+        fun seekTo(target: Long) {
+            stream.close()
+            stream = contentResolver.openInputStream(uri) ?: throw java.io.IOException("无法重新打开文件")
+            var skipped = 0L
+            while (skipped < target) {
+                val n = stream.skip(target - skipped)
+                if (n > 0) skipped += n else {
+                    if (stream.read() < 0) throw java.io.IOException("文件读取位置无效")
+                    skipped++
+                }
+            }
+        }
+        try {
+            seekTo(offset)
 
             val buffer = ByteArray(4 * 1024 * 1024)
             while (offset < size) {
+                val chunkStart = offset
                 val count = minOf(buffer.size.toLong(), size - offset).toInt()
+                val chunkEnd = chunkStart + count.toLong()
                 var filled = 0
                 while (filled < count) {
                     val n = stream.read(buffer, filled, count - filled)
@@ -1662,54 +2804,116 @@ class MainActivity : AppCompatActivity() {
                     filled += n
                 }
 
-                var advanced = false
-                var lastError: Exception? = null
-                for (attempt in 1..4) {
-                    try {
-                        val chunk = buffer.copyOf(count).toRequestBody("application/octet-stream".toMediaType())
-                        http.newCall(Request.Builder().url(uploadUrl("chunk", offset)).put(chunk).build()).execute().use { response ->
-                            if (response.code == 408 || response.code == 429 || response.code >= 500) {
-                                lastError = java.io.IOException("临时传输错误 (${response.code})")
-                            } else {
-                                if (!response.isSuccessful) throw java.io.IOException("发送失败 (${response.code})")
-                                val next = JSONObject(response.body?.string().orEmpty()).optLong("offset", -1L)
-                                if (next !in (offset + 1)..size) throw java.io.IOException("电脑返回的断点位置无效")
-                                offset = next
-                                advanced = true
+                val chunk = buffer.copyOf(count)
+                val sender = ResumableChunkSender(
+                    networkGeneration = { discoveryNetworkGeneration },
+                    sendChunk = { requestOffset, bytes ->
+                        try {
+                            val body = bytes.toRequestBody("application/octet-stream".toMediaType())
+                            executeTransfer(Request.Builder().url(uploadUrl("chunk", requestOffset))
+                                .header("X-Nearlink-Transfer-Protocol", "2").put(body).build()).use { response ->
+                                if (response.code == 403) {
+                                    renewTicket()
+                                    throw java.io.IOException("连接地址变化，正在续接传输")
+                                }
+                                if (response.code == 408 || response.code == 429 || response.code >= 500)
+                                    throw RetryableTransferException("临时传输错误 (${response.code})", response.header("Retry-After"))
+                                if (!response.isSuccessful) throw DesktopTransferRejectedException("发送失败 (${response.code})")
+                                verifyTransferProtocol(response)
+                                JSONObject(response.body?.string().orEmpty()).optLong("offset", -1L)
                             }
+                        } catch (rejected: DesktopTransferRejectedException) {
+                            throw rejected
                         }
-                    } catch (error: Exception) { lastError = error }
-                    if (!advanced && attempt < 4) {
-                        Thread.sleep(250L shl (attempt - 1))
+                    },
+                    queryStatus = {
                         val state = status()
-                        if (state.second) return
-                        if (state.first > offset) { offset = state.first; advanced = true }
-                    }
-                    if (advanced) break
+                        ResumableChunkSender.Status(state.first, state.second)
+                    },
+                    ensureActive = { ensurePhoneTransferActive(null) },
+                    isPermanentFailure = { it is PermanentTransferException || it is InvalidChunkStatusException },
+                    retryDelayMillis = { attempt, error ->
+                        desktopTransferRetryDelayMillis(attempt, (error as? RetryableTransferException)?.retryAfter)
+                    },
+                    waitBeforeRetry = ::sleepForTransferRetry
+                )
+                val sent = sender.send(chunkStart, chunk)
+                if (sent.completed) {
+                    if (!removeDesktopTransfer(journalKey, transferId))
+                        throw java.io.IOException("文件已送达，但无法清除本地续传记录；请稍后重试")
+                    return
                 }
-                if (!advanced) throw java.io.IOException("数据块重试失败", lastError)
+                offset = sent.offset
+                if (offset != chunkEnd) seekTo(offset)
             }
+        } finally {
+            try { stream.close() } catch (_: Exception) { }
+        }
+
+        if (!hashUri(uri, size).equals(sha256, ignoreCase = true)) {
+            throw DesktopTransferRejectedException("发送期间文件内容发生变化；接收端未提交文件")
         }
 
         var lastError: Exception? = null
-        for (attempt in 1..4) {
+        val commitRetryBudget = RouteRetryBudget(8, discoveryNetworkGeneration)
+        while (true) {
+            val generationAtAttemptStart = discoveryNetworkGeneration
+            val attempt = commitRetryBudget.beginAttempt(generationAtAttemptStart) ?: break
+            var completed = false
+            var retryAfter: String? = null
             try {
-                http.newCall(Request.Builder().url(uploadUrl("complete")).post(ByteArray(0).toRequestBody()).build()).execute().use { response ->
-                    if (!response.isSuccessful) throw java.io.IOException("文件校验或保存失败 (${response.code})")
+                executeTransfer(Request.Builder().url(uploadUrl("complete")).header("X-Nearlink-Transfer-Protocol", "2").post(ByteArray(0).toRequestBody()).build()).use { response ->
+                    if (response.code == 403) { renewTicket(); throw java.io.IOException("连接地址变化，正在续接传输") }
+                    if (response.code == 408 || response.code == 429 || response.code >= 500) {
+                        lastError = java.io.IOException("文件提交暂时失败 (${response.code})")
+                        retryAfter = response.header("Retry-After")
+                    } else {
+                        if (!response.isSuccessful) throw DesktopTransferRejectedException("文件校验或保存失败 (${response.code})")
+                        verifyTransferProtocol(response)
+                        completed = true
+                    }
                 }
-                return
+                if (completed) {
+                    if (!removeDesktopTransfer(journalKey, transferId))
+                        throw java.io.IOException("文件已送达，但无法清除本地续传记录；请稍后重试")
+                    return
+                }
+            } catch (rejected: DesktopTransferRejectedException) {
+                throw rejected
             } catch (error: Exception) {
                 lastError = error
-                if (attempt < 4) Thread.sleep(250L shl (attempt - 1))
             }
+            val generationAfterAttempt = discoveryNetworkGeneration
+            commitRetryBudget.observeAfterAttempt(generationAtAttemptStart, generationAfterAttempt)
+            if (attempt < 8 || generationAfterAttempt != generationAtAttemptStart)
+                sleepForTransferRetry(desktopTransferRetryDelayMillis(attempt, retryAfter), generationAtAttemptStart)
         }
         throw java.io.IOException("文件入库未确认", lastError)
+    }
+
+    private fun verifyTransferProtocol(response: Response) {
+        val version = response.header("X-Nearlink-Transfer-Protocol")
+        if (version != null && version != "2") throw DesktopTransferRejectedException("电脑使用了不兼容的传输协议版本")
+    }
+
+    private fun desktopTransferRetryDelayMillis(attempt: Int, retryAfter: String? = null): Long {
+        val retryValue = retryAfter?.trim()
+        val requestedDelay = retryValue?.toLongOrNull()?.coerceIn(1L, 10L)?.times(1000L)
+            ?: retryValue?.let {
+                try {
+                    val retryAt = java.time.ZonedDateTime.parse(it, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                    java.time.Duration.between(java.time.Instant.now(), retryAt.toInstant()).toMillis()
+                } catch (_: Exception) { null }
+            }
+        val serverDelay = requestedDelay?.coerceIn(250L, 10_000L)
+        val backoff = serverDelay ?: minOf(15_000L, 500L shl (attempt - 1))
+        return backoff + java.util.concurrent.ThreadLocalRandom.current().nextLong(400L)
     }
 
     private fun loadPreview(device: Desktop, item: JSONObject, view: ImageView) {
         val base = endpoint(device, "/api/preview/${encode(item.optString("id"))}") ?: return
         val url = base.newBuilder().addQueryParameter("code", device.code).addQueryParameter("session", device.session).build()
-        http.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
+        lanHttpClient(pinnedFingerprint = device.fingerprint).newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) {}
             override fun onResponse(call: Call, response: Response) { response.use { if (it.isSuccessful) { val bitmap = it.body?.byteStream()?.use { input -> BitmapFactory.decodeStream(input) }; if (bitmap != null) main { view.setImageBitmap(bitmap); view.alpha = 0f; view.animate().alpha(1f).setDuration(180).start() } } } }
         })
@@ -1718,7 +2922,7 @@ class MainActivity : AppCompatActivity() {
     private fun download(item: JSONObject, destination: Uri) {
         if (item.has("path")) {
             val source = File(item.optString("path"))
-            phoneTransferExecutor.execute {
+            executePhoneTask(onRejected = { toast("后台任务繁忙，暂时无法保存文件") }) {
                 try {
                     if (!source.isFile) throw java.io.IOException("接收的文件已不存在")
                     FileInputStream(source).use { input -> contentResolver.openOutputStream(destination)?.use { output -> input.copyTo(output, 128 * 1024) } ?: throw java.io.IOException("无法写入目标位置") }
@@ -1727,16 +2931,51 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val device = devices.getOrNull(selected) ?: return
+        val fileId = item.optString("id")
         val fileName = item.optString("name", "Nearlink 文件")
-        val base = endpoint(device, "/api/file/${encode(item.optString("id"))}") ?: return
-        val url = base.newBuilder().addQueryParameter("code", device.code).addQueryParameter("name", fileName).addQueryParameter("session", device.session).build()
-        http.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: java.io.IOException) { main { toast("保存失败：${e.message}") } }
-            override fun onResponse(call: Call, response: Response) { response.use { if (!it.isSuccessful) { main { toast("保存失败 (${it.code})") }; return }
-                try { val input = it.body?.byteStream() ?: throw java.io.IOException("文件为空"); contentResolver.openOutputStream(destination)?.use { out -> input.use { stream -> stream.copyTo(out, 128 * 1024) } } ?: throw java.io.IOException("无法写入目标位置") }
-                catch (e: Exception) { main { toast("保存失败：${e.message}") } }
-            } }
-        })
+        val peerId = device.deviceId.ifBlank { "${device.code}|${device.session}" }
+        val resumeIdentity = "$peerId\n${device.session}\n$fileId\n${item.optLong("size", -1)}"
+        fun fileUrl(base: HttpUrl): String {
+            return base.newBuilder()
+                .addQueryParameter("code", device.code).addQueryParameter("name", fileName)
+                .addQueryParameter("session", device.session).build().toString()
+        }
+        val currentBase = endpoint(device, "/api/file/${encode(fileId)}") ?: return
+        val storedBase = runCatching {
+            val uri = URI(device.url)
+            HttpUrl.Builder().scheme(uri.scheme).host(uri.host)
+                .port(if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80)
+                .encodedPath("/api/file/${encode(fileId)}").build()
+        }.getOrNull()
+        val legacyUrls = buildList {
+            add(fileUrl(currentBase))
+            storedBase?.let { add(fileUrl(it)) }
+        }
+        executePhoneTask(onRejected = { toast("后台任务繁忙，暂时无法下载文件") }) {
+            try {
+                ResumableDownload.download(
+                    clientProvider = { lanHttpClient(45, awaitWifiNetworkForTransfer(), device.fingerprint) },
+                    urlProvider = {
+                        val current = endpoint(device, "/api/file/${encode(fileId)}")
+                            ?: throw java.io.IOException("无法解析接收设备地址")
+                        fileUrl(current)
+                    },
+                    resumeIdentity = resumeIdentity,
+                    legacyUrls = legacyUrls,
+                    storageDirectory = File(filesDir, "nearlink-downloads"),
+                    expectedSize = item.optLong("size", -1),
+                    openDestination = { contentResolver.openOutputStream(destination, "wt") ?: throw java.io.IOException("无法写入目标位置") },
+                    activeCalls = activeDesktopTransferCalls,
+                    networkGeneration = { discoveryNetworkGeneration },
+                    rollbackDestination = {
+                        val deleted = runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, destination) }
+                            .getOrDefault(false)
+                        if (!deleted) contentResolver.delete(destination, null, null)
+                    }
+                )
+                toast("文件已保存")
+            } catch (e: Exception) { toast("保存失败：${e.message}") }
+        }
     }
 
     private fun addDesktopFromLink(link: String) {
@@ -1744,10 +2983,17 @@ class MainActivity : AppCompatActivity() {
             val uri = URI(link.trim())
             val query = uri.rawQuery.orEmpty().split('&').mapNotNull { part -> val p = part.split('=', limit = 2); if (p.size == 2) URLDecoder.decode(p[0], "UTF-8") to URLDecoder.decode(p[1], "UTF-8") else null }.toMap()
             val code = query["code"] ?: throw IllegalArgumentException("链接中没有配对码")
-            if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank()) throw IllegalArgumentException("请输入有效的 Nearlink 连接链接")
+            if (uri.scheme != "https" || uri.host.isNullOrBlank()) throw IllegalArgumentException("请使用新版 Nearlink 的安全配对二维码")
+            val fingerprint = query["fingerprint"].orEmpty().uppercase()
+            if (fingerprint.length != 64 || !fingerprint.all { it.digitToIntOrNull(16) != null })
+                throw IllegalArgumentException("二维码缺少设备安全指纹，请更新电脑端后重新扫码")
             val baseUrl = "${uri.scheme}://${uri.authority}"
             val existing = devices.indexOfFirst { it.url == baseUrl && it.code == code }
             if (existing >= 0) {
+                if (devices[existing].fingerprint.isNotBlank() && !devices[existing].fingerprint.equals(fingerprint, ignoreCase = true))
+                    throw IllegalArgumentException("电脑安全身份已变化，请先移除旧设备再重新配对")
+                devices[existing] = devices[existing].copy(fingerprint = fingerprint)
+                saveDevices()
                 selected = existing
                 page = "传输"
                 if (!sockets.containsKey(devices[existing].url)) connectOne(devices[existing])
@@ -1757,7 +3003,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
-            val desktop = Desktop(baseUrl, code, "Nearlink 电脑 ${uri.host}", UUID.randomUUID().toString(), query["deviceId"].orEmpty())
+            val desktop = Desktop(baseUrl, code, "Nearlink 电脑 ${uri.host}", UUID.randomUUID().toString(), query["deviceId"].orEmpty(), fingerprint)
             devices.add(desktop)
             selected = devices.lastIndex
             saveDevices()
@@ -1774,14 +3020,27 @@ class MainActivity : AppCompatActivity() {
         }.show()
     }
 
-    private fun endpoint(device: Desktop, path: String): HttpUrl? = try { val uri = URI(device.url); HttpUrl.Builder().scheme(uri.scheme).host(uri.host).port(if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80).encodedPath(path).build() } catch (_: Exception) { null }
+    private fun endpoint(device: Desktop, path: String): HttpUrl? = try {
+        val discoveredPeer = device.deviceId.takeIf(String::isNotBlank)?.let(nearbyDesktops::get)
+        val discoveredUrl = when {
+            discoveredPeer == null -> device.url
+            NearbyRouteFreshness.isCurrent(discoveredPeer.routeGeneration, discoveredPeer.lastSeen,
+                discoveryNetworkGeneration, System.currentTimeMillis()) -> discoveredPeer.url
+            else -> throw java.io.IOException("正在重新搜索附近的电脑")
+        }
+        val uri = URI(discoveredUrl)
+        if (uri.scheme != "https" || device.fingerprint.length != 64) throw java.io.IOException("设备没有经过配对确认的 HTTPS 身份，请重新扫码配对")
+        HttpUrl.Builder().scheme(uri.scheme).host(uri.host)
+            .port(if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80)
+            .encodedPath(path).build()
+    } catch (_: Exception) { null }
     private fun queryName(uri: Uri): String? = contentResolver.query(uri, null, null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(c.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null }
-    private fun loadDevices() { val raw = getSharedPreferences("nearlink", MODE_PRIVATE).getString("devices", "[]") ?: "[]"; try { val arr = JSONArray(raw); for (i in 0 until arr.length()) { val o = arr.getJSONObject(i); val oldUrl = o.getString("url"); val parsed = URI(oldUrl); val url = if (parsed.port > 0 && parsed.port != 51461) "${parsed.scheme}://${parsed.host}:51461" else oldUrl.trimEnd('/'); devices.add(Desktop(url, o.getString("code"), o.getString("name"), o.optString("session").ifBlank { UUID.randomUUID().toString() }, o.optString("deviceId"))) }; selected = getSharedPreferences("nearlink", MODE_PRIVATE).getInt("selected", 0).coerceIn(0, (devices.size - 1).coerceAtLeast(0)); saveDevices() } catch (_: Exception) { devices.clear() } }
+    private fun loadDevices() { val raw = getSharedPreferences("nearlink", MODE_PRIVATE).getString("devices", "[]") ?: "[]"; try { val arr = JSONArray(raw); for (i in 0 until arr.length()) { val o = arr.getJSONObject(i); val oldUrl = o.getString("url"); val parsed = URI(oldUrl); val url = if (parsed.port > 0 && parsed.port != 51461) "${parsed.scheme}://${parsed.host}:51461" else oldUrl.trimEnd('/'); devices.add(Desktop(url, o.getString("code"), o.getString("name"), o.optString("session").ifBlank { UUID.randomUUID().toString() }, o.optString("deviceId"), o.optString("fingerprint").uppercase())) }; selected = getSharedPreferences("nearlink", MODE_PRIVATE).getInt("selected", 0).coerceIn(0, (devices.size - 1).coerceAtLeast(0)); saveDevices() } catch (_: Exception) { devices.clear() } }
     private fun currentDeviceName(): String = getSharedPreferences("nearlink", MODE_PRIVATE)
         .getString("deviceName", null)?.trim()?.takeIf(String::isNotBlank)
         ?: android.os.Build.MODEL.takeIf(String::isNotBlank)?.take(32)
         ?: "Android 手机"
-    private fun saveDevices() { val arr = JSONArray(); devices.forEach { arr.put(JSONObject().put("url", it.url).put("code", it.code).put("name", it.name).put("session", it.session).put("deviceId", it.deviceId)) }; getSharedPreferences("nearlink", MODE_PRIVATE).edit().putString("devices", arr.toString()).putInt("selected", selected).apply() }
+    private fun saveDevices() { val arr = JSONArray(); devices.forEach { arr.put(JSONObject().put("url", it.url).put("code", it.code).put("name", it.name).put("session", it.session).put("deviceId", it.deviceId).put("fingerprint", it.fingerprint)) }; getSharedPreferences("nearlink", MODE_PRIVATE).edit().putString("devices", arr.toString()).putInt("selected", selected).apply() }
     private fun updateStatus() {
         val online = sockets.size
         val pairedIds = devices.mapNotNull { it.deviceId.takeIf(String::isNotBlank) }.toSet()
@@ -1805,14 +3064,30 @@ class MainActivity : AppCompatActivity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun main(block: () -> Unit) { handler.post(block) }
     private fun toast(text: String) = main { Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
+    private fun executePhoneTask(
+        onRejected: () -> Unit = { toast("后台任务繁忙，请稍后再试") },
+        task: () -> Unit
+    ) {
+        try {
+            phoneTransferExecutor.execute { task() }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            onRejected()
+        }
+    }
     private fun formatSize(size: Long): String = when { size < 1024 -> "$size B"; size < 1024 * 1024 -> "%.1f KB".format(size / 1024.0); size < 1024L * 1024 * 1024 -> "%.1f MB".format(size / (1024.0 * 1024)); else -> "%.2f GB".format(size / (1024.0 * 1024 * 1024)) }
     private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 }
 
-private class NearbyRadarView(context: android.content.Context, darkMode: Boolean, private val foundCount: Int) : View(context) {
+private class NearbyRadarView(
+    context: android.content.Context,
+    private val darkMode: Boolean,
+    private val devices: List<RadarDevice>,
+    private val onDeviceClick: (RadarDevice) -> Unit
+) : View(context) {
     private val density = resources.displayMetrics.density
     private var scanPhase = 0f
     private var scanAnimator: ValueAnimator? = null
+    private var isScanning = false
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = if (darkMode) 0xff354153.toInt() else 0xffd9e0e9.toInt()
         style = Paint.Style.STROKE
@@ -1840,15 +3115,7 @@ private class NearbyRadarView(context: android.content.Context, darkMode: Boolea
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()) {
-            scanAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1900L
-                repeatCount = ValueAnimator.INFINITE
-                interpolator = android.view.animation.LinearInterpolator()
-                addUpdateListener { scanPhase = it.animatedValue as Float; invalidate() }
-                start()
-            }
-        }
+        setScanning(isScanning)
     }
 
     override fun onDetachedFromWindow() {
@@ -1857,32 +3124,126 @@ private class NearbyRadarView(context: android.content.Context, darkMode: Boolea
         super.onDetachedFromWindow()
     }
 
+    fun setScanning(scanning: Boolean) {
+        isScanning = scanning
+        if (!scanning) {
+            scanAnimator?.cancel()
+            scanAnimator = null
+        } else if (isAttachedToWindow && scanAnimator == null && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
+            scanAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1900L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = android.view.animation.LinearInterpolator()
+                addUpdateListener { scanPhase = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+        invalidate()
+    }
+
+    private fun deviceCenters(cx: Float, cy: Float, maxRadius: Float): List<Pair<Float, Float>> {
+        if (devices.isEmpty()) return emptyList()
+        val slotsPerRing = 6
+        return devices.indices.map { index ->
+            val ring = index / slotsPerRing
+            val slot = index % slotsPerRing
+            val countOnRing = minOf(slotsPerRing, devices.size - ring * slotsPerRing)
+            val angle = Math.toRadians((-90.0 + slot * (360.0 / countOnRing)))
+            val radius = maxRadius * (if (ring == 0) .80f else .96f - (ring - 1) * .12f)
+            (cx + kotlin.math.cos(angle).toFloat() * radius) to (cy + kotlin.math.sin(angle).toFloat() * radius)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_UP) {
+            val cx = width / 2f
+            val cy = height * .50f
+            val maxRadius = minOf(width * .39f, height * .39f)
+            val hitRadius = 25f * density
+            val centers = deviceCenters(cx, cy, maxRadius)
+            val index = centers.indices.firstOrNull { i ->
+                val dx = event.x - centers[i].first
+                val dy = event.y - centers[i].second
+                dx * dx + dy * dy <= hitRadius * hitRadius
+            }
+            if (index != null) {
+                performClick()
+                onDeviceClick(devices[index])
+                return true
+            }
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val cx = width / 2f
-        val cy = height * 0.53f
-        val maxRadius = minOf(width * 0.39f, height * 0.47f)
-        pulsePaint.alpha = ((1f - scanPhase) * 150f).toInt().coerceIn(0, 150)
-        canvas.drawCircle(cx, cy, maxRadius * (.12f + .88f * scanPhase), pulsePaint)
-        pulsePaint.alpha = 255
+        val cy = height * .50f
+        val maxRadius = minOf(width * .39f, height * .39f)
+        if (isScanning) {
+            pulsePaint.alpha = ((1f - scanPhase) * 150f).toInt().coerceIn(0, 150)
+            canvas.drawCircle(cx, cy, maxRadius * (.12f + .88f * scanPhase), pulsePaint)
+            pulsePaint.alpha = 255
+        }
         listOf(1f, .73f, .46f).forEach { scale ->
             canvas.drawCircle(cx, cy, maxRadius * scale, ringPaint)
         }
-        canvas.drawCircle(cx, cy, 24f * density, centerFill)
+        // Keep the backing disk larger than the outer radio wave so no arc
+        // appears to escape the blue center during the scan animation.
+        canvas.drawCircle(cx, cy, 32f * density, centerFill)
+        // Shift the top-heavy Wi-Fi mark down so its visual bounds are centered
+        // within the backing disk, rather than centering only its arc circles.
+        val logoCy = cy + 11f * density
         // Three open radio waves and a center point form a simple discovery beacon.
         listOf(13f, 20f, 27f).forEach { radius ->
             val r = radius * density
-            canvas.drawArc(cx - r, cy - r, cx + r, cy + r, 218f, 104f, false, accentPaint)
+            canvas.drawArc(cx - r, logoCy - r, cx + r, logoCy + r, 218f, 104f, false, accentPaint)
         }
-        canvas.drawCircle(cx, cy, 3.2f * density, dotPaint)
-        val nodeRadius = maxRadius * .73f
-        if (foundCount > 0) canvas.drawCircle(cx - nodeRadius * .72f, cy - nodeRadius * .45f, 4f * density, dotPaint)
-        if (foundCount > 1) canvas.drawCircle(cx + nodeRadius * .72f, cy - nodeRadius * .45f, 4f * density, dotPaint)
+        canvas.drawCircle(cx, logoCy, 3.2f * density, dotPaint)
+        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; textAlign = Paint.Align.CENTER; textSize = 9f * density; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
+        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (darkMode) 0xffd8e0eb.toInt() else 0xff435064.toInt(); textAlign = Paint.Align.CENTER; textSize = 10f * density }
+        val statePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (darkMode) 0xffaab5c3.toInt() else 0xff6f7a8b.toInt(); textAlign = Paint.Align.CENTER; textSize = 8f * density }
+        deviceCenters(cx, cy, maxRadius).forEachIndexed { index, (x, y) ->
+            val device = devices[index]
+            val nodeRadius = 16f * density
+            val nodeColor = when {
+                device.pending -> if (darkMode) 0xff755a2d.toInt() else 0xffffedc2.toInt()
+                device.paired -> if (darkMode) 0xff2b4775.toInt() else 0xffe5efff.toInt()
+                else -> if (darkMode) 0xff303a48.toInt() else 0xffffffff.toInt()
+            }
+            val nodeStroke = when {
+                device.pending -> 0xffd49a35.toInt()
+                device.paired -> if (darkMode) 0xff82aaff.toInt() else 0xff4778ce.toInt()
+                else -> if (darkMode) 0xff586474.toInt() else 0xffaeb8c5.toInt()
+            }
+            canvas.drawCircle(x, y, nodeRadius, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = nodeColor; style = Paint.Style.FILL })
+            canvas.drawCircle(x, y, nodeRadius, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = nodeStroke; style = Paint.Style.STROKE; strokeWidth = 1.4f * density })
+            iconPaint.color = if (device.pending) 0xff9a6815.toInt() else if (device.paired) (if (darkMode) 0xffc6d9ff.toInt() else 0xff315fa8.toInt()) else secondaryColor()
+            canvas.drawText(if (device.isPhone) "手机" else "电脑", x, y + 3.2f * density, iconPaint)
+            val name = if (device.name.length > 7) device.name.take(6) + "…" else device.name
+            val state = when { device.pending -> "等待确认"; device.paired -> "打开传输"; else -> "申请配对" }
+            val isLowerHalf = y > cy + 8f * density
+            if (isLowerHalf) {
+                canvas.drawText(state, x, y - nodeRadius - 3f * density, statePaint)
+                canvas.drawText(name, x, y - nodeRadius - statePaint.textSize - 4f * density, namePaint)
+            } else {
+                canvas.drawText(name, x, y + nodeRadius + namePaint.textSize + 2f * density, namePaint)
+                canvas.drawText(state, x, y + nodeRadius + namePaint.textSize + statePaint.textSize + 3f * density, statePaint)
+            }
+        }
     }
+
+    private fun secondaryColor() = if (darkMode) 0xffc0cad8.toInt() else 0xff566273.toInt()
 }
 
 private class DrawingOverlayView(context: android.content.Context, private val onTap: () -> Unit) : View(context) {
-    private val strokes = mutableListOf<Path>()
+    private data class InkStroke(val points: MutableList<PointF>, val color: Int)
+    private val strokes = mutableListOf<InkStroke>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.RED
         style = Paint.Style.STROKE
@@ -1890,35 +3251,78 @@ private class DrawingOverlayView(context: android.content.Context, private val o
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private var active: Path? = null
+    private var active: InkStroke? = null
+    private var brushColor = Color.RED
+    private var eraserEnabled = false
+    private var erasingThisGesture = false
     private var downX = 0f
     private var downY = 0f
     private var moved = false
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        strokes.forEach { canvas.drawPath(it, paint) }
+        strokes.forEach { stroke ->
+            paint.color = stroke.color
+            val path = Path()
+            stroke.points.firstOrNull()?.let { first ->
+                path.moveTo(first.x, first.y)
+                stroke.points.drop(1).forEach { point -> path.lineTo(point.x, point.y) }
+                if (stroke.points.size == 1) canvas.drawCircle(first.x, first.y, paint.strokeWidth / 2, paint)
+                else canvas.drawPath(path, paint)
+            }
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x; downY = event.y; moved = false
-                active = Path().also { it.moveTo(event.x, event.y); strokes.add(it) }
+                erasingThisGesture = eraserEnabled
+                if (erasingThisGesture) eraseAt(event.x, event.y)
+                else active = InkStroke(mutableListOf(PointF(event.x, event.y)), brushColor).also(strokes::add)
                 invalidate(); return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (kotlin.math.abs(event.x - downX) + kotlin.math.abs(event.y - downY) > 18f * resources.displayMetrics.density) moved = true
-                active?.lineTo(event.x, event.y); invalidate(); return true
+                if (erasingThisGesture) eraseAt(event.x, event.y)
+                else active?.points?.add(PointF(event.x, event.y))
+                invalidate(); return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                active?.lineTo(event.x, event.y); active = null; invalidate()
-                if (event.actionMasked == MotionEvent.ACTION_UP && !moved) onTap()
+                active?.points?.add(PointF(event.x, event.y)); active = null; invalidate()
+                if (event.actionMasked == MotionEvent.ACTION_UP && !moved && !erasingThisGesture) onTap()
+                erasingThisGesture = false
                 return true
             }
         }
         return true
     }
 
+    private fun eraseAt(x: Float, y: Float) {
+        val radius = 20f * resources.displayMetrics.density
+        val radiusSquared = radius * radius
+        val hit = strokes.indices.reversed().firstOrNull { index ->
+            val points = strokes[index].points
+            if (points.size == 1) {
+                val dx = x - points[0].x; val dy = y - points[0].y
+                dx * dx + dy * dy <= radiusSquared
+            } else {
+                (0 until points.lastIndex).any { segment ->
+                    val start = points[segment]; val end = points[segment + 1]
+                    val dx = end.x - start.x; val dy = end.y - start.y
+                    val lengthSquared = dx * dx + dy * dy
+                    val amount = if (lengthSquared == 0f) 0f else (((x - start.x) * dx + (y - start.y) * dy) / lengthSquared).coerceIn(0f, 1f)
+                    val nearestX = start.x + amount * dx; val nearestY = start.y + amount * dy
+                    val distanceX = x - nearestX; val distanceY = y - nearestY
+                    distanceX * distanceX + distanceY * distanceY <= radiusSquared
+                }
+            }
+        }
+        if (hit != null) strokes.removeAt(hit)
+    }
+
+    fun setBrushColor(color: Int) { brushColor = color }
+    fun setEraserEnabled(enabled: Boolean) { eraserEnabled = enabled }
+    fun isEraserEnabled(): Boolean = eraserEnabled
     fun clear() { strokes.clear(); active = null; invalidate() }
 }

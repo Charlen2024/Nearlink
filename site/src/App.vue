@@ -15,21 +15,33 @@ const showAnnouncement = ref(true)
 const features = [
   {
     number: '01',
-    title: '设备互相发现',
-    description: '连接同一局域网后查看附近设备。为手机和电脑设置自己的名称，一眼认出发送方与接收方。',
+    title: '附近设备，一眼认清',
+    description: '自动发现同一局域网内的 Nearlink 设备。通过配对申请确认连接，还可以给设备设置自己的名称。',
     symbol: '⌕',
   },
   {
     number: '02',
-    title: '消息和文件，各自清楚',
-    description: '短消息保留在会话里；图片显示缩略图，其他文件显示类型与大小，收到后可以多选和批量保存。',
+    title: '手机、电脑，双向互传',
+    description: '手机到电脑、电脑到电脑、手机到手机，都可以在设备间发送消息和文件；发送方向不受设备类型限制。',
     symbol: '▤',
   },
   {
     number: '03',
-    title: '传输有校验，也能续上',
-    description: 'Windows 文件上传使用分块传输、确认偏移与 SHA-256 校验；连接中断后可从已确认位置继续。',
+    title: '消息、图片和文件，清楚好找',
+    description: '会话分别呈现消息与文件，图片可以预览和涂鸦，文字消息可以复制，收到的文件也能选择后批量保存。',
+    symbol: '▧',
+  },
+  {
+    number: '04',
+    title: '大文件传输，断了也能接着来',
+    description: '分块写入并记录接收进度，网络中断后按已确认位置续传；完成后校验文件大小与 SHA-256，降低传输损坏风险。',
     symbol: '↻',
+  },
+  {
+    number: '05',
+    title: 'Windows 上，拖进来或右键发送',
+    description: '把文件拖到传输会话即可发送；也可以在资源管理器中选择文件，通过 Nearlink 右键菜单发给已连接设备。',
+    symbol: '↗',
   },
 ]
 

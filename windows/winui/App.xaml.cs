@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 
 namespace Nearlink.Native;
 
@@ -26,6 +27,12 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        NearlinkLog.Initialize();
+        NearlinkLog.CreateLogger<App>().LogInformation("Nearlink desktop starting; version {Version}", typeof(App).Assembly.GetName().Version);
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            NearlinkLog.CreateLogger<App>().LogCritical(args.ExceptionObject as Exception, "Unhandled process exception; terminating={IsTerminating}", args.IsTerminating);
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+            NearlinkLog.CreateLogger<App>().LogError(args.Exception, "Unobserved background task exception");
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         _instanceMutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
         _isPrimaryInstance = createdNew;
@@ -48,6 +55,7 @@ public partial class App : Application
         _window = new MainWindow();
         _window.Closed += (_, _) =>
         {
+            NearlinkLog.CreateLogger<App>().LogInformation("Nearlink desktop window closed");
             _pipeLifetime.Cancel();
             _explorerDebounce?.Dispose();
             try { _instanceMutex.ReleaseMutex(); } catch { }

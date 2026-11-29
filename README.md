@@ -6,8 +6,9 @@ Nearlink is a local-network messaging and file-transfer app for Windows and Andr
 
 - Pair and manage multiple Windows and Android devices.
 - Exchange messages and files in real time, with session history and image previews.
-- Transfer files between paired Windows computers and between Android and Windows.
-- Upload in 4 MiB chunks, query confirmed offsets after connection loss, and resume the active transfer.
+- Transfer files between paired Windows computers, Android and Windows, and Android phones directly with each other.
+- Transfer in 4 MiB chunks, query confirmed offsets after connection loss, and resume the active transfer.
+- Resume Windows and Android downloads from the last locally persisted byte after a connection loss or app restart; verify the completed file before replacing the destination.
 - Verify file length and SHA-256 before committing received files; use atomic file moves and idempotent transfer IDs to avoid duplicate history entries after a lost response.
 - Preserve incoming-transfer approval for Android-to-Windows file sends.
 
@@ -64,9 +65,23 @@ For this GitHub-hosted project, GitHub Actions is the recommended CI/release run
 
 ## Transfer architecture
 
+See [`docs/transfer-protocol-v2.md`](docs/transfer-protocol-v2.md) for the shared logical transfer contract and its HTTP / phone-socket adapters.
+
 `windows/ReliableTransfer.cs` owns upload retries, chunk offsets, file hashing, download verification, and the sender's durable transfer journal. `windows/TransferHost.cs` exposes the authorized LAN endpoints. `windows/TransferStore.cs` persists resumable chunks and commits verified files to session history. `windows/RemoteDesktopSession.cs` and the local host both use the same C# transfer module. The Android desktop-upload flow speaks the same chunk protocol and carries a short-lived, device-bound approval ticket.
 
-Downloads currently retry from the beginning into a temporary file; offset-based resume is implemented for uploads. Android-to-Android direct transfer uses its existing peer socket protocol and has not yet been migrated to the shared chunk protocol.
+Windows and Android downloads resume with HTTP range requests into stable temporary files and are committed only after length and SHA-256 validation. Android stages downloads in app-private storage before copying the verified file to the user-selected destination. Desktop-bound uploads use the shared HTTP chunk protocol. Android-to-Android direct transfers negotiate protocol version 2 and use 4 MiB chunks, durable receiver checkpoints, idempotent retries, and final SHA-256 verification; version 1 peers retain the legacy whole-file fallback. Both receiver implementations use a shared protocol conformance vector, and Android's production socket framing is exercised against it. The HTTP and phone-socket wire formats and sender retry state machines remain separate.
+
+### Transfer reliability checks
+
+Run the Windows verifier with:
+
+    dotnet run --project windows/verification/Nearlink.TransferStore.Verification.csproj -c Release
+
+Run Android unit tests from the android directory with:
+
+    .\gradlew.bat :app:testDebugUnitTest
+
+The Windows checks include the production HTTP sender and receiver on loopback, route changes, acknowledgement loss, concurrency, and durable-store recovery. Android tests cover the shared phone-socket protocol vector, concurrent checkpoint recovery, and Wi-Fi route changes for downloads.
 
 ## Security and privacy
 

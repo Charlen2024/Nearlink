@@ -39,6 +39,9 @@
     <Compile Include="winui\App.xaml.cs" />
     <Compile Include="winui\MainWindow.xaml.cs" />
     <Compile Include="TransferHost.cs" />
+    <Compile Include="LanTlsIdentity.cs" />
+    <Compile Include="CertificatePin.cs" />
+    <Compile Include="NearlinkLog.cs" />
     <Compile Include="TransferStore.cs" />
     <Compile Include="ReliableTransfer.cs" />
     <Compile Include="DesktopSyncClient.cs" />

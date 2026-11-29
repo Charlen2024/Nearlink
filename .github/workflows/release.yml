@@ -118,11 +118,12 @@ jobs:
           chmod 600 ~/.ssh/nearlink_deploy
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           TARGET="$DEPLOY_USER@$DEPLOY_HOST"
+          SSH_OPTIONS=(-i ~/.ssh/nearlink_deploy -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=90)
           REMOTE_TMP="/tmp/nearlink-release"
           RELEASE_URL="https://github.com/Charlen2024/Nearlink/releases/download/$TAG"
-          ssh -i ~/.ssh/nearlink_deploy "$TARGET" "rm -rf '$REMOTE_TMP' && mkdir -m 700 '$REMOTE_TMP'"
-          scp -i ~/.ssh/nearlink_deploy windows.json android.json "$TARGET:$REMOTE_TMP/"
-          ssh -i ~/.ssh/nearlink_deploy "$TARGET" bash -s -- "$REMOTE_TMP" "$RELEASE_URL" <<'REMOTE_SCRIPT'
+          ssh "${SSH_OPTIONS[@]}" "$TARGET" "rm -rf '$REMOTE_TMP' && mkdir -m 700 '$REMOTE_TMP'"
+          scp "${SSH_OPTIONS[@]}" windows.json android.json "$TARGET:$REMOTE_TMP/"
+          ssh "${SSH_OPTIONS[@]}" "$TARGET" bash -s -- "$REMOTE_TMP" "$RELEASE_URL" <<'REMOTE_SCRIPT'
           set -euo pipefail
           staging_dir="$1"
           release_url="$2"

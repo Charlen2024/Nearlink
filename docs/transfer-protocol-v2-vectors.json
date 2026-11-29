@@ -1,0 +1,27 @@
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "senderId": "shared-protocol-vector",
+  "renamedSenderName": "Shared protocol vector sender renamed",
+  "name": "protocol-v2-vector.bin",
+  "contentType": "application/octet-stream",
+  "payloadBase64": "YWJjZGVmZ2hpamtsbW5vcA==",
+  "sha256": "F39DAC6CBABA535E2C207CD0CD8F154974223C848F727F98B3564CEA569B41CF",
+  "emptyFileSha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+  "emptyFileTransferId": "55555555555555555555555555555555",
+  "invalidSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "invalidDigestTransferId": "fedcba9876543210fedcba9876543210",
+  "malformedSha256": "not-a-sha256-digest",
+  "malformedDigestTransferId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "conflictingName": "protocol-v2-conflict.bin",
+  "incompleteCompletionOffset": 8,
+  "chunks": [
+    { "offset": 0, "length": 5, "nextOffset": 5 },
+    { "offset": 5, "length": 3, "nextOffset": 8 },
+    { "offset": 8, "length": 8, "nextOffset": 16 }
+  ],
+  "duplicateChunkIndex": 0,
+  "duplicateAckOffset": 8,
+  "mismatchedReplayBase64": "WFhYWFg=",
+  "gapOffset": 9,
+  "gapChunkBase64": "eA=="
+}
